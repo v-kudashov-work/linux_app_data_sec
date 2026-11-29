@@ -962,14 +962,12 @@ static int sync_config_to_entries(struct bpf_object *obj,
                     }
 
                     if (!prog_found) {
-                        for (int m = 0; m < temp_entries[i].allowed_count; m++) {
-                            if (strcmp(entries[j].allowed_paths[k], temp_entries[i].allowed_paths[m]) == 0) {
-                                prog_found = 1;
-                                break;
-                            }
-                        }
-                        entries[j].allowed_inodes[k] = 0;
-                        entries[j].allowed_devs[k] = 0;
+                        // Слоты НЕ обнуляем: remove_program_from_entry снимет ключ из карты
+                        // по РЕАЛЬНЫМ старым dev/inode. Если программа есть в конфиге,
+                        // второй проход добавит её заново с новыми dev/inode.
+                        SYSLOG_INFO_D("Removing program from %s: %s",
+                                      entries[j].path, entries[j].allowed_paths[k]);
+                        remove_program_from_entry(obj, j, k);
                     }
 
                     if (!prog_found) {
