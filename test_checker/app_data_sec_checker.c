@@ -429,7 +429,7 @@ static void timestamp_now(char *buf, size_t size)
 }
 
 static FILE *g_logf = NULL;
-
+static char g_logpath[PATH_MAX * 2 + 128];   // заполняется один раз в main
 // Пишем в syslog И на рабочий стол одной функцией.
 static void err_log(const char *fmt, ...)
 {
@@ -441,6 +441,15 @@ static void err_log(const char *fmt, ...)
 
     syslog(LOG_ERR, "%s", msg);
 
+    // Ленивое открытие: файл создаётся/открывается только при первой ошибке.
+    // В чистом прогоне (ошибок нет) файл на рабочем столе не трогаем вовсе.
+    if (!g_logf && g_logpath[0] != '\0') {
+        g_logf = fopen(g_logpath, "a");
+        if (!g_logf) {
+            syslog(LOG_WARNING, "cannot open log file %s: %s",
+                   g_logpath, strerror(errno));
+        }
+    }
     if (g_logf) {
         char ts[64];
         timestamp_now(ts, sizeof(ts));
@@ -456,14 +465,6 @@ static void err_log(const char *fmt, ...)
 static void scan_folders(void)
 {
     int eperm = 0, eacces = 0, enoent = 0, other = 0, readable = 0;
-
-    // Разделитель между циклами: видно, где закончился предыдущий прогон
-    if (g_logf) {
-        char ts[64];
-        timestamp_now(ts, sizeof(ts));
-        fprintf(g_logf, "%s ---- scan ----\n", ts);
-        fflush(g_logf);
-    }
 
     for (int i = 0; i < g_folders.count; i++) {
         errno = 0;
@@ -498,16 +499,6 @@ static void scan_folders(void)
     // ЯВНЫЙ счётчик несуществующих папок
     syslog(LOG_INFO, "nonexistent folders: %d (see 'does not exist' lines above; parser dropped=%d)",
            g_stats.dropped, g_stats.dropped);
-    // Итог цикла пишем ВСЕГДА, даже без ошибок: файл не остаётся пустым
-    if (g_logf) {
-        char ts[64];
-        timestamp_now(ts, sizeof(ts));
-        fprintf(g_logf,
-                "%s scan finished: checked=%d readable=%d EPERM=%d EACCES=%d ENOENT=%d other=%d; directives=%d dropped=%d unknown=%d\n",
-                ts, g_folders.count, readable, eperm, eacces, enoent, other,
-                g_stats.directives, g_stats.dropped, g_stats.unknown);
-        fflush(g_logf);
-    }
 }
 
 // ============================================================================
@@ -537,14 +528,13 @@ int main(int argc, char **argv)
 
     char desk[PATH_MAX * 2];
     get_desktop_dir(desk, sizeof(desk));
-    char logpath[PATH_MAX * 2 + 128];
-    int lp = snprintf(logpath, sizeof(logpath), "%s/%s", desk, LOG_NAME);
-    if (lp < 0 || (size_t)lp >= sizeof(logpath)) {
-        snprintf(logpath, sizeof(logpath), "%s/%s", "/tmp", LOG_NAME);
+    int lp = snprintf(g_logpath, sizeof(g_logpath), "%s/%s", desk, LOG_NAME);
+    if (lp < 0 || (size_t)lp >= sizeof(g_logpath)) {
+        snprintf(g_logpath, sizeof(g_logpath), "%s/%s", "/tmp", LOG_NAME);
     }
 
     syslog(LOG_INFO, "checker %s started, config: %s, interval: %d s, log: %s",
-           VERSION, cfg, SCAN_INTERVAL_SECONDS, logpath);
+           VERSION, cfg, SCAN_INTERVAL_SECONDS, g_logpath);
 
     while (keep_running) {
         int enabled = 0;
@@ -554,12 +544,9 @@ int main(int argc, char **argv)
             if (!enabled) {
                 syslog(LOG_INFO, "checker disabled by config (enable)");
             } else {
-                g_logf = fopen(logpath, "a");
-                if (!g_logf) {
-                    syslog(LOG_WARNING, "cannot open log file %s: %s",
-                           logpath, strerror(errno));
-                }
                 scan_folders();
+                // Файл лога открывается внутри err_log только при ошибках;
+                // если ошибок не было - g_logf остаётся NULL, файл не тронут.
                 if (g_logf) {
                     fclose(g_logf);
                     g_logf = NULL;
