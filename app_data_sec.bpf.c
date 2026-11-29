@@ -35,14 +35,6 @@
 // Смещение члена name в struct file_system_type — из vmlinux.h, применится CO-RE
 #define FST_NAME_OFF __builtin_offsetof(struct file_system_type, name)
 
-// Значение folder_allowed_programs_map: все разрешённые программы папки в одной записи.
-// Поле _pad гарантирует выравнивание массива на 8 байт независимо от packed-соседей.
-struct folder_allowed_val {
-    __u32 count;
-    __u32 _pad;
-    struct inode_key progs[MAX_ALLOWED_PROGRAMS];
-};
-
 // СТРУКТУРЫ ДЛЯ НОВОЙ АРХИТЕКТУРЫ
 struct protected_folder_config {
     __u64 dev;
@@ -66,10 +58,14 @@ struct {
     __type(value, struct protected_folder_config);
 } folder_config_map SEC(".maps");
 
-// Карта: inode папки -> набор разрешённых программ (одна запись на папку).
-// Prealloc (без BPF_F_NO_PREALLOC): lookup без блокировок, вся память
-// (~16 МиБ при 5000 папок) выделяется при загрузке и не зависит от того,
-// сколько программ реально разрешено.
+// Значение: массив разрешенных программ одной папки (одно значение на папку)
+struct folder_allowed_val {
+    __u32 count;
+    __u32 _pad;     // явное выравнивание массива на 8 байт (вместо packed)
+    struct inode_key progs[MAX_ALLOWED_PROGRAMS];
+};
+
+// Карта: inode папки -> массив разрешенных программ
 struct {
     __uint(type, BPF_MAP_TYPE_HASH);
     __uint(max_entries, MAX_PROTECTED_PATHS);
@@ -411,8 +407,8 @@ static __always_inline int is_allowed_for_folder(struct task_struct *task, __u64
         return 0;
     }
 
-    // Один lookup на всю проверку: набор программ лежит в значении записи
     struct inode_key f_key = { .dev = folder_dev, .inode = folder_inode };
+
     struct folder_allowed_val *allowed = bpf_map_lookup_elem(&folder_allowed_programs_map, &f_key);
     if (!allowed || allowed->count == 0) {
         return 0;
@@ -432,7 +428,6 @@ static __always_inline int is_allowed_for_folder(struct task_struct *task, __u64
             continue;
         }
 
-        int found = 0;
 //        #pragma unroll
         for (int i = 0; i < MAX_ALLOWED_PROGRAMS; i++) {
             if (i >= allowed->count) {
@@ -442,13 +437,8 @@ static __always_inline int is_allowed_for_folder(struct task_struct *task, __u64
             if (allowed->progs[i].inode != 0
                 && allowed->progs[i].inode == exe_inode.inode
                 && allowed->progs[i].dev == exe_inode.dev) {
-                found = 1;
-                break;
+                return 1;
             }
-        }
-
-        if (found) {
-            return 1;
         }
 
         current_task = get_parent_task(current_task);

@@ -106,8 +106,8 @@ struct inode_key {
     __u64 inode;
 } __attribute__((packed));
 
-// Значение folder_allowed_programs_map: все разрешённые программы папки в одной записи.
-// Лейаут идентичен BPF-версии: _pad гарантирует выравнивание массива на 8 байт.
+// Значение карты folder_allowed_programs_map: массив программ одной папки.
+// Лейаут обязан совпадать с BPF-версией: явный _pad вместо packed (выравнивание progs на 8)
 struct folder_allowed_val {
     __u32 count;
     __u32 _pad;
@@ -133,42 +133,6 @@ struct protect_entry {
     time_t last_check;
     int is_home;
 };
-
-// Единая точка записи набора программ папки в BPF:
-// значение карты всегда перезаписывается ЦЕЛИКОМ из локального состояния entry.
-// Атомарный update_elem исключает рассинхронизацию индексов после сдвига массивов.
-static int update_folder_programs_in_bpf(struct bpf_object *obj, struct protect_entry *entry)
-{
-    if (!obj || !entry) return -1;
-
-    struct bpf_map *map = bpf_object__find_map_by_name(obj, "folder_allowed_programs_map");
-    if (!map) return -1;
-
-    int fd = bpf_map__fd(map);
-    if (fd < 0) return -1;
-
-    struct folder_allowed_val val;
-    memset(&val, 0, sizeof(val));
-    val.count = 0;
-    for (int i = 0; i < entry->allowed_count && i < MAX_ALLOWED; i++) {
-        val.progs[i].dev = entry->allowed_devs[i];
-        val.progs[i].inode = entry->allowed_inodes[i];
-        val.count++;
-    }
-
-    struct inode_key fkey = {
-            .dev = entry->dev,
-            .inode = entry->inode,
-    };
-
-    if (bpf_map_update_elem(fd, &fkey, &val, BPF_ANY) < 0) {
-        SYSLOG_ERR("  Failed to update programs in BPF for folder %s: errno=%d", entry->path, errno);
-        return -1;
-    }
-
-    SYSLOG_INFO_D("  Programs updated in BPF: folder %s, count=%d", entry->path, val.count);
-    return 0;
-}
 
 struct protect_template {
     char pattern[MAX_PATH_LEN];
@@ -480,6 +444,51 @@ static int scan_home_for_template(const char *subpath, char **found_paths, int m
 }
 
 // ============================================================================
+// ХЕЛПЕР: ЗНАЧЕНИЕ КАРТЫ ПРОГРАММ ПИШЕТСЯ ЦЕЛИКОМ ИЗ ENTRIES
+// ============================================================================
+
+// Атомарно перезаписывает folder_allowed_programs_map для папки значением,
+// собранным из локального состояния. Карта всегда является зеркалом entries.
+static int update_folder_programs_in_bpf(struct bpf_object *obj, const struct protect_entry *entry)
+{
+    if (!obj || !entry) {
+        return -1;
+    }
+
+    struct bpf_map *map = bpf_object__find_map_by_name(obj, "folder_allowed_programs_map");
+    if (!map) {
+        SYSLOG_ERR("folder_allowed_programs_map not found");
+        return -1;
+    }
+    int fd = bpf_map__fd(map);
+    if (fd < 0) {
+        return -1;
+    }
+
+    struct folder_allowed_val val;
+    memset(&val, 0, sizeof(val));
+    int n = entry->allowed_count;
+    if (n > MAX_ALLOWED) {
+        n = MAX_ALLOWED;
+    }
+    val.count = (__u32)n;
+    for (int j = 0; j < n; j++) {
+        val.progs[j].dev = entry->allowed_devs[j];
+        val.progs[j].inode = entry->allowed_inodes[j];
+    }
+
+    struct inode_key fkey = {
+            .dev = entry->dev,
+            .inode = entry->inode,
+    };
+    if (bpf_map_update_elem(fd, &fkey, &val, BPF_ANY) != 0) {
+        SYSLOG_ERR("Failed to update folder_allowed_programs_map: errno=%d", errno);
+        return -1;
+    }
+    return 0;
+}
+
+// ============================================================================
 // ОПЕРАЦИЯ 1: ДОБАВЛЕНИЕ ПАПКИ В ENTRIES И BPF (DEV)
 // ============================================================================
 
@@ -544,10 +553,8 @@ static int add_folder_to_entries(struct bpf_object *obj, struct protect_entry *n
             }
         }
 
-        // Добавляем программы: весь набор одним атомарным update
-        if (update_folder_programs_in_bpf(obj, new_entry) < 0) {
-            SYSLOG_ERR("Failed to add programs to BPF: %s", new_entry->path);
-        } else {
+        // Добавляем программы: значение карты пишется целиком из entries (один update)
+        if (update_folder_programs_in_bpf(obj, &entries[entry_count - 1]) == 0) {
             for (int j = 0; j < new_entry->allowed_count && j < MAX_ALLOWED; j++) {
                 SYSLOG_INFO("  Added program %d: %s (dev: %lu, inode: %lu)",
                             j, new_entry->allowed_paths[j],
@@ -576,16 +583,20 @@ static int remove_program_from_entry(struct bpf_object *obj, int entry_idx, int 
         return -1;
     }
 
-    __u64 folder_dev = entries[entry_idx].dev;
-    __u64 folder_inode = entries[entry_idx].inode;
     __u64 program_inode = entries[entry_idx].allowed_inodes[prog_idx];
     __u64 program_dev = entries[entry_idx].allowed_devs[prog_idx];
     char *path = entries[entry_idx].path;
 
     SYSLOG_INFO_D("=== REMOVE PROGRAM ===");
-    SYSLOG_INFO_D("  Folder: %s (dev: %lu, inode: %lu)", path, (unsigned long)folder_dev, (unsigned long)folder_inode);
+    SYSLOG_INFO_D("  Folder: %s (dev: %lu, inode: %lu)", path,
+                  (unsigned long)entries[entry_idx].dev,
+                  (unsigned long)entries[entry_idx].inode);
     SYSLOG_INFO_D("  Program: %s (dev: %lu, inode: %lu)",
                   entries[entry_idx].allowed_paths[prog_idx], (unsigned long)program_dev, (unsigned long)program_inode);
+
+    // Путь программы сохраняем до сдвига (после сдвига слот занят соседней программой)
+    char prog_path[MAX_PATH_LEN];
+    safe_strcpy(prog_path, entries[entry_idx].allowed_paths[prog_idx], MAX_PATH_LEN);
 
     for (int i = prog_idx; i < entries[entry_idx].allowed_count - 1; i++) {
         entries[entry_idx].allowed_devs[i] = entries[entry_idx].allowed_devs[i + 1];
@@ -594,17 +605,13 @@ static int remove_program_from_entry(struct bpf_object *obj, int entry_idx, int 
     }
     entries[entry_idx].allowed_count--;
 
-    // Перезаписываем весь набор одним атомарным update
+    // Перезаписываем значение карты целиком из обновленного entries
     if (obj) {
-        if (update_folder_programs_in_bpf(obj, &entries[entry_idx]) < 0) {
-            SYSLOG_ERR("  Failed to update programs in BPF after removal");
-        } else {
-            SYSLOG_INFO_D("  Programs updated in BPF after removal");
-        }
+        update_folder_programs_in_bpf(obj, &entries[entry_idx]);
     }
 
     SYSLOG_INFO("Removed program from %s: %s (dev: %lu, inode: %lu)",
-                path, entries[entry_idx].allowed_paths[prog_idx],(unsigned long)program_dev, (unsigned long)program_inode);
+                path, prog_path, (unsigned long)program_dev, (unsigned long)program_inode);
 
     SYSLOG_INFO_D("=== REMOVE PROGRAM COMPLETE ===");
     return 0;
@@ -621,27 +628,23 @@ static int disable_program_from_ebpf(struct bpf_object *obj, int entry_idx, int 
         return -1;
     }
 
-    __u64 folder_dev = entries[entry_idx].dev;
-    __u64 folder_inode = entries[entry_idx].inode;
     __u64 program_inode = entries[entry_idx].allowed_inodes[prog_idx];
     __u64 program_dev = entries[entry_idx].allowed_devs[prog_idx];
     char *path = entries[entry_idx].path;
 
     SYSLOG_INFO_D("=== DISABLE PROGRAM ===");
-    SYSLOG_INFO_D("  Folder: %s (dev: %lu, inode: %lu)", path, (unsigned long)folder_dev, (unsigned long)folder_inode);
+    SYSLOG_INFO_D("  Folder: %s (dev: %lu, inode: %lu)", path,
+                  (unsigned long)entries[entry_idx].dev,
+                  (unsigned long)entries[entry_idx].inode);
     SYSLOG_INFO_D("  Program: %s (dev: %lu, inode: %lu)",
                   entries[entry_idx].allowed_paths[prog_idx], (unsigned long)program_dev, (unsigned long)program_inode);
 
+    // Сбрасываем слот, затем перезаписываем значение карты целиком из entries
     entries[entry_idx].allowed_inodes[prog_idx] = 0;
     entries[entry_idx].allowed_devs[prog_idx] = 0;   // DEV: сбрасываем и dev
 
-    // Перезаписываем весь набор одним атомарным update (слот остается нулевым)
     if (obj) {
-        if (update_folder_programs_in_bpf(obj, &entries[entry_idx]) < 0) {
-            SYSLOG_ERR("  Failed to update programs in BPF after disable");
-        } else {
-            SYSLOG_INFO_D("  Programs updated in BPF after disable");
-        }
+        update_folder_programs_in_bpf(obj, &entries[entry_idx]);
     }
 
     SYSLOG_INFO("Disable program from %s: %s (dev: %lu, inode: %lu)",
@@ -690,19 +693,19 @@ static int remove_folder_from_entries(struct bpf_object *obj, int entry_idx) {
             }
         }
 
-        // Удаляем программы папки: теперь это одна запись — один delete по ключу папки
+        // Удаляем значение папки из карты программ одним delete
         map = bpf_object__find_map_by_name(obj, "folder_allowed_programs_map");
         if (map) {
             int fd = bpf_map__fd(map);
             if (fd >= 0) {
-                struct inode_key fkey = {
+                struct inode_key pkey = {
                         .dev = folder_dev,
                         .inode = folder_inode,
                 };
-                if (bpf_map_delete_elem(fd, &fkey) < 0) {
-                    SYSLOG_ERR("  Failed to remove programs from BPF");
+                if (bpf_map_delete_elem(fd, &pkey) < 0) {
+                    SYSLOG_ERR("  Failed to remove folder from folder_allowed_programs_map");
                 } else {
-                    SYSLOG_INFO_D("  All programs removed from BPF");
+                    SYSLOG_INFO_D("  Folder removed from folder_allowed_programs_map");
                 }
             }
         }
@@ -752,12 +755,10 @@ static int add_program_to_folder(struct bpf_object *obj, struct protect_entry *e
         }
     }
 
-    __u64 folder_dev = entry->dev;
-    __u64 folder_inode = entry->inode;
     int new_idx = entry->allowed_count;
 
     SYSLOG_INFO_D("Adding program to folder %s: %s (dev: %lu, inode: %lu)",
-                  entry->path, program_path, (unsigned long)program_dev, (unsigned long)program_inode);
+                  entry->path, program_path, (unsigned long)entry->dev, (unsigned long)entry->inode);
 
     // 1. Добавляем в entries
     entry->allowed_devs[new_idx] = program_dev;
@@ -765,52 +766,14 @@ static int add_program_to_folder(struct bpf_object *obj, struct protect_entry *e
     safe_strcpy(entry->allowed_paths[new_idx], program_path, MAX_PATH_LEN);
     entry->allowed_count++;
 
-    // 2. Перезаписываем весь набор одним атомарным update, при ошибке откатываем entries
-    if (obj) {
-        if (update_folder_programs_in_bpf(obj, entry) < 0) {
-            entry->allowed_count--;
-            entry->allowed_devs[new_idx] = 0;
-            entry->allowed_inodes[new_idx] = 0;
-            memset(entry->allowed_paths[new_idx], 0, MAX_PATH_LEN);
-            return -1;
-        }
-        SYSLOG_INFO_D("  Programs updated in BPF: dev=%llu, inode=%llu, new (dev=%llu, inode=%llu, idx=%d)",
-                      (unsigned long long)folder_dev,
-                      (unsigned long long)folder_inode,
-                      (unsigned long long)program_dev,
-                      (unsigned long long)program_inode,
-                      new_idx);
-    }
-
-    // 3. Обновляем конфигурацию папки в BPF (увеличиваем счетчик программ)
-    if (obj) {
-        struct bpf_map *map = bpf_object__find_map_by_name(obj, "folder_config_map");
-        if (map) {
-            int fd = bpf_map__fd(map);
-            if (fd >= 0) {
-                struct inode_key fkey = {
-                        .dev = folder_dev,
-                        .inode = folder_inode,
-                };
-                struct protected_folder_config config = {
-                        .dev = folder_dev,
-                        .folder_inode = folder_inode,
-                        .allowed_program_count = entry->allowed_count,
-                };
-                int err = bpf_map_update_elem(fd, &fkey, &config, BPF_ANY);
-                if (err < 0) {
-                    SYSLOG_ERR("  Failed to update folder config in BPF: %d", err);
-                    entry->allowed_count--;
-                    entry->allowed_inodes[new_idx] = 0;
-                    entry->allowed_devs[new_idx] = 0;
-                    memset(entry->allowed_paths[new_idx], 0, MAX_PATH_LEN);
-                    return -1;
-                }
-                SYSLOG_INFO_D("  Folder config updated: dev=%llu, inode=%llu, programs=%d",
-                              (unsigned long long)folder_dev, (unsigned long long)folder_inode,
-                              entry->allowed_count);
-            }
-        }
+    // 2. Перезаписываем значение карты программ целиком из entries (один update)
+    if (obj && update_folder_programs_in_bpf(obj, entry) < 0) {
+        // Откат локального состояния при ошибке записи в карту
+        entry->allowed_count--;
+        entry->allowed_devs[new_idx] = 0;
+        entry->allowed_inodes[new_idx] = 0;
+        memset(entry->allowed_paths[new_idx], 0, MAX_PATH_LEN);
+        return -1;
     }
 
     SYSLOG_INFO("Added program to %s: %s (dev: %lu, inode: %lu)",
@@ -1389,13 +1352,10 @@ static int scan_all_entries(struct bpf_object *obj) {
                 entries[i].allowed_devs[j] = ik.dev;
                 entries[i].allowed_inodes[j] = ik.inode;
 
-                if (obj) {
-                    // Перезаписываем весь набор одним атомарным update
-                    if (update_folder_programs_in_bpf(obj, &entries[i]) == 0) {
-                        SYSLOG_INFO("Updated program: %s (new dev: %lu, inode: %lu)",
-                                    program_path, (unsigned long)ik.dev, (unsigned long)ik.inode);
-                        total_added++;
-                    }
+                if (obj && update_folder_programs_in_bpf(obj, &entries[i]) == 0) {
+                    SYSLOG_INFO("Updated program: %s (new dev: %lu, inode: %lu)",
+                                program_path, (unsigned long)ik.dev, (unsigned long)ik.inode);
+                    total_added++;
                 }
             }
         }
@@ -1440,31 +1400,12 @@ static int scan_missing_programs(struct bpf_object *obj) {
                     entries[i].allowed_devs[j] = ik.dev;
                     entries[i].allowed_inodes[j] = ik.inode;
 
-                    // Перезаписываем весь набор одним атомарным update
                     if (obj && update_folder_programs_in_bpf(obj, &entries[i]) == 0) {
                         SYSLOG_INFO("Program appeared: %s (dev: %lu, inode: %lu)",
                                     program_path, (unsigned long)ik.dev, (unsigned long)ik.inode);
                         found_new++;
                     }
 
-                    // DEV: обновляем конфиг папки — ключ struct inode_key
-                    struct bpf_map *map = bpf_object__find_map_by_name(obj, "folder_config_map");
-                    if (map) {
-                        int fd = bpf_map__fd(map);
-                        if (fd >= 0) {
-                            struct inode_key fkey = {
-                                    .dev = entries[i].dev,
-                                    .inode = entries[i].inode,
-                            };
-                            struct protected_folder_config config = {
-                                    .dev = entries[i].dev,
-                                    .folder_inode = entries[i].inode,
-                                    .allowed_program_count = entries[i].allowed_count,
-                            };
-                            bpf_map_update_elem(fd, &fkey, &config, BPF_ANY);
-                            SYSLOG_INFO_D("    Folder config updated");
-                        }
-                    }
                 }
             }
         }
