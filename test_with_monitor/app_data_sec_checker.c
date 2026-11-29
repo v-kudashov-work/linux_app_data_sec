@@ -1,4 +1,4 @@
-// app_data_sec_monitor.c - монитор читаемости защищённых папок
+// app_data_sec_checker.c - монитор читаемости защищённых папок
 //
 // Раз в 15 минут читает конфиг (формат как у app_data_sec_loader) и сканирует
 // все папки из конфига (protect / scan_mount), пытаясь прочитать их содержимое.
@@ -7,9 +7,9 @@
 //
 // Это НЕ сервис: обычная программа для добавления в автозапуск.
 //
-// Сборка: gcc -Wall -O2 -o app_data_sec_monitor app_data_sec_monitor.c
-// Запуск: app_data_sec_monitor [/путь/к/конфигу]
-// Отладка парсинга: APP_SEC_DIAG=1 app_data_sec_monitor ...
+// Сборка: gcc -Wall -O2 -o app_data_sec_checker app_data_sec_checker.c
+// Запуск: app_data_sec_checker [/путь/к/конфигу]
+// Отладка парсинга: APP_SEC_DIAG=1 app_data_sec_checker ...
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -30,13 +30,13 @@
 #define VERSION_DATE "2026-11-29"
 #define DEFAULT_CONFIG_PATH "/etc/app_data_sec.conf"
 #define SCAN_INTERVAL_SECONDS 900
-#define LOG_NAME "app_data_sec_monitor.log"
+#define LOG_NAME "app_data_sec_checker.log"
 
 #define MAX_LINE_LEN 2048
 #define MAX_TOKEN_LEN 4096
 #define MAX_FOLDERS 5000
 #define MAX_MISSING_LOGGED 50   // не более стольких "не существует" за цикл
-#define LOG_PROG "app_data_sec_monitor"
+#define LOG_PROG "app_data_sec_checker"
 
 static volatile sig_atomic_t keep_running = 1;
 
@@ -525,7 +525,7 @@ int main(int argc, char **argv)
         snprintf(logpath, sizeof(logpath), "%s/%s", "/tmp", LOG_NAME);
     }
 
-    syslog(LOG_INFO, "monitor %s started, config: %s, interval: %d s, log: %s",
+    syslog(LOG_INFO, "checker %s started, config: %s, interval: %d s, log: %s",
            VERSION, cfg, SCAN_INTERVAL_SECONDS, logpath);
 
     while (keep_running) {
@@ -534,7 +534,7 @@ int main(int argc, char **argv)
         g_missing_seen_count = 0;
         if (parse_config(cfg, &enabled) == 0) {
             if (!enabled) {
-                syslog(LOG_INFO, "monitoring disabled by config (enable)");
+                syslog(LOG_INFO, "checker disabled by config (enable)");
             } else {
                 g_logf = fopen(logpath, "a");
                 if (!g_logf) {
@@ -557,7 +557,7 @@ int main(int argc, char **argv)
         }
     }
 
-    syslog(LOG_INFO, "monitor %s stopped", VERSION);
+    syslog(LOG_INFO, "checker %s stopped", VERSION);
     closelog();
     return 0;
 }

@@ -1,14 +1,14 @@
 Сборка и автозапуск
-gcc -Wall -O2 -o app_data_sec_monitor app_data_sec_monitor.c
-sudo cp app_data_sec_monitor /usr/local/bin/
+gcc -Wall -O2 -o app_data_sec_checker app_data_sec_checker.c
+sudo cp app_data_sec_checker /usr/local/bin/
 
 
-~/.config/autostart/app_data_sec_monitor.desktop:
+~/.config/autostart/app_data_sec_checker.desktop:
 
 [Desktop Entry]
 Type=Application
-Name=App Data Sec Monitor
-Exec=/usr/local/bin/app_data_sec_monitor
+Name=App Data Sec Checker
+Exec=/usr/local/bin/app_data_sec_checker
 X-GNOME-Autostart-enabled=true
 
 
