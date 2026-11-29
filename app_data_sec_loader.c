@@ -2039,6 +2039,14 @@ int main(int argc, char **argv) {
     int log_level = 1;
     const char *bpf_file = NULL;
 
+// Обработка --version: до блокировки повторного запуска и openlog
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "-v") == 0 || strcmp(argv[i], "--version") == 0) {
+            printf("app_data_sec_loader v%s (built: %s)\n", VERSION, VERSION_DATE);
+            return 0;
+        }
+    }
+
 // Обработка --rescan
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--rescan") == 0) {

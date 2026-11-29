@@ -457,6 +457,14 @@ static void scan_folders(void)
 {
     int eperm = 0, eacces = 0, enoent = 0, other = 0, readable = 0;
 
+    // Разделитель между циклами: видно, где закончился предыдущий прогон
+    if (g_logf) {
+        char ts[64];
+        timestamp_now(ts, sizeof(ts));
+        fprintf(g_logf, "%s ---- scan ----\n", ts);
+        fflush(g_logf);
+    }
+
     for (int i = 0; i < g_folders.count; i++) {
         errno = 0;
         DIR *d = opendir(g_folders.paths[i]);
@@ -490,6 +498,16 @@ static void scan_folders(void)
     // ЯВНЫЙ счётчик несуществующих папок
     syslog(LOG_INFO, "nonexistent folders: %d (see 'does not exist' lines above; parser dropped=%d)",
            g_stats.dropped, g_stats.dropped);
+    // Итог цикла пишем ВСЕГДА, даже без ошибок: файл не остаётся пустым
+    if (g_logf) {
+        char ts[64];
+        timestamp_now(ts, sizeof(ts));
+        fprintf(g_logf,
+                "%s scan finished: checked=%d readable=%d EPERM=%d EACCES=%d ENOENT=%d other=%d; directives=%d dropped=%d unknown=%d\n",
+                ts, g_folders.count, readable, eperm, eacces, enoent, other,
+                g_stats.directives, g_stats.dropped, g_stats.unknown);
+        fflush(g_logf);
+    }
 }
 
 // ============================================================================
