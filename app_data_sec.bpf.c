@@ -35,6 +35,14 @@
 // Смещение члена name в struct file_system_type — из vmlinux.h, применится CO-RE
 #define FST_NAME_OFF __builtin_offsetof(struct file_system_type, name)
 
+// Значение folder_allowed_programs_map: все разрешённые программы папки в одной записи.
+// Поле _pad гарантирует выравнивание массива на 8 байт независимо от packed-соседей.
+struct folder_allowed_val {
+    __u32 count;
+    __u32 _pad;
+    struct inode_key progs[MAX_ALLOWED_PROGRAMS];
+};
+
 // СТРУКТУРЫ ДЛЯ НОВОЙ АРХИТЕКТУРЫ
 struct protected_folder_config {
     __u64 dev;
@@ -47,14 +55,6 @@ struct inode_key {
     __u64 dev;
     __u64 inode;
 } __attribute__((packed));
-
-// Значение карты разрешённых программ: одна запись на папку.
-// Лейаут обязан совпадать с лоадером (тот же порядок полей и паддинг).
-struct folder_allowed_val {
-    __u32 count;    // число заполненных элементов (может быть меньше MAX)
-    __u32 _pad;
-    struct inode_key progs[MAX_ALLOWED_PROGRAMS];
-};
 
 #define INODE_KEY_NOT_FOUND (struct inode_key){ .dev = 0, .inode = 0 }
 
@@ -404,38 +404,54 @@ static __always_inline struct task_struct *get_parent_task(struct task_struct *t
     return parent;
 }
 
-// Проверка дерева процессов против набора разрешённых программ папки.
-// Набор получен одним lookup'ом значения-массива (вместо до 200 lookup'ов);
-// запись folder_config_map здесь не нужна: папка уже найдена вызывающим.
-static __always_inline int is_allowed_for_folder(struct task_struct *task,
-                                                 const struct folder_allowed_val *allowed,
-                                                 __u32 cnt)
+// Проверка, является ли процесс разрешенным для конкретной папки
+static __always_inline int is_allowed_for_folder(struct task_struct *task, __u64 folder_dev, __u64 folder_inode)
 {
+    if (!task || folder_inode == 0) {
+        return 0;
+    }
+
+    // Один lookup на всю проверку: набор программ лежит в значении записи
+    struct inode_key f_key = { .dev = folder_dev, .inode = folder_inode };
+    struct folder_allowed_val *allowed = bpf_map_lookup_elem(&folder_allowed_programs_map, &f_key);
+    if (!allowed || allowed->count == 0) {
+        return 0;
+    }
+
+    struct task_struct *current_task = task;
+
+//    #pragma unroll
     for (int depth = 0; depth < MAX_DEPTH_FOR_APP; depth++) {
-        if (!task) {
+        if (!current_task) {
             break;
         }
 
-        struct inode_key exe_inode = get_process_exe_inode(task);
-        if (exe_inode.inode != 0) {
-            int found = 0;
-            for (int i = 0; i < MAX_ALLOWED_PROGRAMS; i++) {
-                if (i >= cnt) {
-                    break;
-                }
-                if (allowed->progs[i].inode != 0
-                    && allowed->progs[i].inode == exe_inode.inode
-                    && allowed->progs[i].dev == exe_inode.dev) {
-                    found = 1;
-                    break;
-                }
+        struct inode_key exe_inode = get_process_exe_inode(current_task);
+        if (exe_inode.inode == 0) {
+            current_task = get_parent_task(current_task);
+            continue;
+        }
+
+        int found = 0;
+//        #pragma unroll
+        for (int i = 0; i < MAX_ALLOWED_PROGRAMS; i++) {
+            if (i >= allowed->count) {
+                break;
             }
-            if (found) {
-                return 1;
+
+            if (allowed->progs[i].inode != 0
+                && allowed->progs[i].inode == exe_inode.inode
+                && allowed->progs[i].dev == exe_inode.dev) {
+                found = 1;
+                break;
             }
         }
 
-        task = get_parent_task(task);
+        if (found) {
+            return 1;
+        }
+
+        current_task = get_parent_task(current_task);
     }
 
     return 0;
@@ -758,17 +774,6 @@ static __always_inline int is_allowed_process_tree_for_folder(__u64 dev, __u64 f
 
     // is_shell = 1;
 
-    // Один lookup набора разрешённых программ на всю проверку
-    struct inode_key f_key = { .dev = dev, .inode = folder_inode };
-    struct folder_allowed_val *allowed = bpf_map_lookup_elem(&folder_allowed_programs_map, &f_key);
-    if (!allowed || allowed->count == 0) {
-        return 0;
-    }
-    __u32 allowed_cnt = allowed->count;
-    if (allowed_cnt > MAX_ALLOWED_PROGRAMS) {
-        allowed_cnt = MAX_ALLOWED_PROGRAMS;
-    }
-
     struct task_struct *task = current_task;
 
 //    #pragma unroll
@@ -777,7 +782,7 @@ static __always_inline int is_allowed_process_tree_for_folder(__u64 dev, __u64 f
             break;
         }
 
-        if (is_allowed_for_folder(task, allowed, allowed_cnt)) {
+        if (is_allowed_for_folder(task, dev, folder_inode)) {
             return 1;
         }
 
