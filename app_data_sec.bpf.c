@@ -63,7 +63,7 @@ struct folder_allowed_val {
     __u32 count;
     __u32 _pad;     // явное выравнивание массива на 8 байт (вместо packed)
     struct inode_key progs[MAX_ALLOWED_PROGRAMS];
-};
+} __attribute__((packed));
 
 // Карта: inode папки -> массив разрешенных программ
 struct {

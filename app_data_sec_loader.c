@@ -112,7 +112,7 @@ struct folder_allowed_val {
     __u32 count;
     __u32 _pad;
     struct inode_key progs[MAX_ALLOWED];
-};
+} __attribute__((packed));
 
 // DEV: конфиг папки теперь содержит dev
 struct protected_folder_config {
