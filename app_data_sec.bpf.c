@@ -223,8 +223,14 @@ static int get_inode_key(struct inode *inode, struct inode_key *out_key)
     int fst = get_fs_type(sb);
 
     if (fst == 2) {
-        // btrfs отдаёт в stat() anon_dev подтома, а не sb->s_dev
-        get_btrfs_anon_dev(inode, &s_dev);
+        /* btrfs отдаёт в stat() anon_dev подтома, а не sb->s_dev.
+         * Если офсеты недоступны (карта не заполнена лоадером), s_dev
+         * остался бы нулём: ключ dev=0 не совпал бы с ключом лоадера.
+         * Отказываемся честно — папка на btrfs останется незащищённой,
+         * но не появится ложных совпадений ключей */
+        if (!get_btrfs_anon_dev(inode, &s_dev)) {
+            return -1;
+        }
     }
     else if (fst == 1) {
         // ext4 (fst == 1)
@@ -1018,6 +1024,9 @@ int BPF_PROG(block_path_rmdir, const struct path *dir, struct dentry *dentry)
 SEC("lsm/path_mkdir")
 int BPF_PROG(block_path_mkdir, const struct path *dir, struct dentry *dentry, umode_t mode)
 {
+    if (!dir) {
+        return 0;
+    }
     return check_access(dir->dentry, "MKDIR", 0);
 }
 
