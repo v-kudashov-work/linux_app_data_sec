@@ -1450,24 +1450,30 @@ static void perform_full_scan(struct bpf_object *obj) {
             entries[i].dev = ik.dev;
             entries[i].inode = ik.inode;
             entries[i].is_active = 1;
-            SYSLOG_INFO_D("New folder found: %s (dev: %lu, inode: %lu)",
-                          entries[i].path, (unsigned long)ik.dev, (unsigned long)ik.inode);
-            add_folder_to_entries(obj, &entries[i]);
-            remove_folder_from_entries(obj, i);
+            /* папка уже в entries — достаточно записать карты */
+            struct bpf_map *map = bpf_object__find_map_by_name(obj, "folder_config_map");
+            if (map) {
+                int fd = bpf_map__fd(map);
+                if (fd >= 0) {
+                    struct inode_key fkey = { .dev = ik.dev, .inode = ik.inode };
+                    struct protected_folder_config cfg = {
+                            .dev = ik.dev,
+                            .folder_inode = ik.inode,
+                            .allowed_program_count = (__u32)entries[i].allowed_count,
+                    };
+                    bpf_map_update_elem(fd, &fkey, &cfg, BPF_ANY);
+                }
+            }
+            update_folder_programs_in_bpf(obj, &entries[i]);
             changed = 1;
         } else if (entries[i].dev != ik.dev || entries[i].inode != ik.inode) {
-            struct protect_entry *new_entry = &entries[i];
-            SYSLOG_INFO_D("Folder recreated: %s (old dev: %lu inode: %lu, new dev: %lu inode: %lu)",
-                          entries[i].path,
-                          (unsigned long)entries[i].dev,
-                          (unsigned long)entries[i].inode,
-                          (unsigned long)ik.dev,
-                          (unsigned long)ik.inode);
+            struct protect_entry saved;
+            memcpy(&saved, &entries[i], sizeof(saved));
             remove_folder_from_entries(obj, i);
-            new_entry->dev = ik.dev;
-            new_entry->inode = ik.inode;
-            new_entry->is_active = 1;
-            add_folder_to_entries(obj, new_entry);
+            saved.dev = ik.dev;
+            saved.inode = ik.inode;
+            saved.is_active = 1;
+            add_folder_to_entries(obj, &saved);
             changed = 1;
         }
     }
