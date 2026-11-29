@@ -1,0 +1,5 @@
+[Desktop Entry]
+Type=Application
+Name=App Data Sec Monitor
+Exec=/usr/local/bin/app_data_sec_monitor
+X-GNOME-Autostart-enabled=true
