@@ -1,21 +1,15 @@
-// app_data_sec_monitor.c - монитор читаемости защищённых папок (v0.5.0)
+// app_data_sec_monitor.c - монитор читаемости защищённых папок
 //
-// Раз в 15 минут читает конфиг (формат как у app_data_sec_loader: первый токен
-// после protect/scan_mount - папка, остальные - программы) и сканирует все папки,
-// пытаясь прочитать их содержимое. Успешное чтение = провал защиты: ошибка в
-// syslog и в лог на рабочем столе. Несуществующие папки не падение защиты -
-// они учитываются в сводке и пишутся в syslog с именем пути.
+// Раз в 15 минут читает конфиг (формат как у app_data_sec_loader) и сканирует
+// все папки из конфига (protect / scan_mount), пытаясь прочитать их содержимое.
+// Если папка читается (а процесс не входит в список разрешённых программ) -
+// это провал защиты: ошибка пишется в syslog и в лог-файл на рабочем столе.
 //
-// Семантика списка папок совпадает с entries лоадера:
-//   - абсолютный путь попадает в список всегда (как в лоадере: "NOT FOUND YET");
-//   - шаблон ~ разворачивается по всем пользователям, добавляются только
-//     реально существующие варианты (как scan_home_for_template в лоадере);
-//   - подшаблон = всё после '~' (со слэшем для "~/x" - как в лоадере).
+// Это НЕ сервис: обычная программа для добавления в автозапуск.
 //
-// Диагностика парсинга: переменная окружения APP_DATA_SEC_MONITOR_DIAG=1
-//
-// Сборка: gcc -Wall -Wextra -O2 -o app_data_sec_monitor app_data_sec_monitor.c
+// Сборка: gcc -Wall -O2 -o app_data_sec_monitor app_data_sec_monitor.c
 // Запуск: app_data_sec_monitor [/путь/к/конфигу]
+// Отладка парсинга: APP_SEC_DIAG=1 app_data_sec_monitor ...
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -30,8 +24,10 @@
 #include <limits.h>
 #include <signal.h>
 #include <sys/types.h>
+#include <stdarg.h>
 
-#define VERSION "0.5.0"
+#define VERSION "0.6.0"
+#define VERSION_DATE "2026-11-29"
 #define DEFAULT_CONFIG_PATH "/etc/app_data_sec.conf"
 #define SCAN_INTERVAL_SECONDS 900
 #define LOG_NAME "app_data_sec_monitor.log"
@@ -39,12 +35,13 @@
 #define MAX_LINE_LEN 2048
 #define MAX_TOKEN_LEN 4096
 #define MAX_FOLDERS 5000
+#define MAX_MISSING_LOGGED 50   // не более стольких "не существует" за цикл
+#define LOG_PROG "app_data_sec_monitor"
 
 static volatile sig_atomic_t keep_running = 1;
-static int g_diag = 0;
 
 // ============================================================================
-// СПИСОК ПАПОК
+// СПИСОК ПАПОК + СТАТИСТИКА ПАРСИНГА
 // ============================================================================
 
 struct folder_list {
@@ -52,7 +49,42 @@ struct folder_list {
     int count;
 };
 
+struct parse_stats {
+    int directives;   // строк protect/scan_mount
+    int dropped;      // путей не существует (или недоступна проверка)
+    int unknown;      // нераспознанных директив
+    int missing_logged; // сколько "не существует" уже выведено в этом цикле
+};
+
 static struct folder_list g_folders;
+static struct parse_stats g_stats;
+
+#define MAX_MISSING_DEDUP 256
+static char g_missing_seen[MAX_MISSING_DEDUP][MAX_TOKEN_LEN];
+static int g_missing_seen_count;
+
+// Уникальный несуществующий путь: посчитать 1 раз, вывести в лог 1 раз.
+static void note_missing(const char *kind, const char *path)
+{
+    if (!path || path[0] == '\0') {
+        return;
+    }
+    for (int i = 0; i < g_missing_seen_count; i++) {
+        if (strcmp(g_missing_seen[i], path) == 0) {
+            return;
+        }
+    }
+    if (g_missing_seen_count < MAX_MISSING_DEDUP) {
+        snprintf(g_missing_seen[g_missing_seen_count], MAX_TOKEN_LEN,
+                 "%s", path);
+        g_missing_seen_count++;
+    }
+    g_stats.dropped++;
+    if (g_stats.missing_logged < MAX_MISSING_LOGGED) {
+        syslog(LOG_INFO, "%s (%s): %s", kind, strerror(errno), path);
+        g_stats.missing_logged++;
+    }
+}
 
 static int add_folder_unique(struct folder_list *l, const char *path)
 {
@@ -70,89 +102,131 @@ static int add_folder_unique(struct folder_list *l, const char *path)
 }
 
 // ============================================================================
-// РАЗВОРАЧИВАНИЕ ШАБЛОНОВ (1:1 С ЛОАДЕРОМ)
+// ДОМАШНИЕ ПАПОКИ (как в лоадере: passwd с uid >= 1000 + остальные в /home)
 // ============================================================================
 
-static int path_is_dir(const char *p)
+static void add_user_home(const char *home, const char *rest)
 {
-    struct stat st;
-    return stat(p, &st) == 0 && S_ISDIR(st.st_mode);
-}
-
-// Вариант шаблона для одного home: expanded = home + subpath.
-// Добавляем только существующие (как scan_home_for_template в лоадере),
-// отброшенные - в DIAG.
-static void add_home_variant(const char *home, const char *subpath, struct folder_list *l)
-{
-    if (!home || home[0] == '\0' || !subpath) {
+    if (!home || home[0] == '\0') {
         return;
     }
     char full[MAX_TOKEN_LEN];
-    int n = snprintf(full, sizeof(full), "%s%s", home, subpath);
-    if (n < 0 || n >= (int)sizeof(full)) {
+    if (rest && rest[0]) {
+        // склейка: home может заканчиваться на '/', rest может начинаться с '/'
+        size_t hl = strlen(home);
+        if (home[hl - 1] == '/' || rest[0] == '/') {
+            snprintf(full, sizeof(full), "%s%s", home, rest);
+        } else {
+            snprintf(full, sizeof(full), "%s/%s", home, rest);
+        }
+    } else {
+        snprintf(full, sizeof(full), "%s", home);
+    }
+
+    struct stat st;
+    if (stat(full, &st) != 0 || !S_ISDIR(st.st_mode)) {
+        // как в лоадере (path_exists в scan_home_for_template):
+        // несуществующие варианты не добавляются
+        note_missing("home variant does not exist", full);
         return;
     }
-    if (path_is_dir(full)) {
-        add_folder_unique(l, full);
-    } else {
-        // как в лоадере: несуществующий вариант шаблона не защищается -
-        // но пишем его в лог по имени, чтобы счётчики были объяснимы
-        syslog(LOG_INFO, "home variant of template does not exist (%s): %s",
-               strerror(errno), full);
-    }
+    add_folder_unique(&g_folders, full);
 }
 
-// pattern: "~" | "~/sub" | "~user/sub" | обычный путь
-// Как в лоадере: подшаблон = всё после '~' целиком. Для "~/sub" он начинается
-// со слэша (путь собирается правильно), для "~user/sub" лоадер склеивает
-// имя пользователя с путём без слэша - монитор сохраняет это поведение 1:1.
-static void expand_pattern(const char *pattern, struct folder_list *l)
+// pattern: "~" | "~/sub" | "~user..." | обычный путь.
+// Как в лоадере: подшаблон берётся целиком после '~' и приклеивается к home.
+static int expand_pattern(const char *pattern, int *added)
 {
+    *added = 0;
     if (!pattern || pattern[0] == '\0') {
-        return;
+        return 0;
     }
 
     if (pattern[0] != '~') {
-        // Абсолютный путь: добавляем всегда, даже если его нет -
-        // лоадер такие пути держит в entries как "NOT FOUND YET, will retry",
-        // скан сообщит об отсутствии по имени.
-        add_folder_unique(l, pattern);
-        return;
-    }
-
-    const char *subpath = pattern + 1;
-
-    // 1. Пользователи из passwd: uid >= 1000 и home строго в /home (как в лоадере)
-    struct passwd *pw;
-    setpwent();
-    while ((pw = getpwent()) != NULL) {
-        if (pw->pw_uid >= 1000 && pw->pw_dir &&
-            strncmp(pw->pw_dir, "/home/", 6) == 0) {
-            add_home_variant(pw->pw_dir, subpath, l);
+        // абсолютный путь: проверяем существование, как лоадер
+        struct stat st;
+        if (stat(pattern, &st) != 0 || !S_ISDIR(st.st_mode)) {
+            note_missing("folder from config does not exist", pattern);
+            return 0;
         }
+        *added = add_folder_unique(&g_folders, pattern);
+        return 0;
     }
-    endpwent();
 
-    // 2. Остальные папки в /home (как в лоадере)
-    DIR *d = opendir("/home");
-    if (d) {
-        struct dirent *de;
-        while ((de = readdir(d)) != NULL) {
-            if (de->d_name[0] == '.') {
-                continue;
-            }
-            char hpath[MAX_TOKEN_LEN];
-            snprintf(hpath, sizeof(hpath), "/home/%s", de->d_name);
-            if (path_is_dir(hpath)) {
-                add_home_variant(hpath, subpath, l);
+    const char *rest = pattern + 1;
+
+    if (rest[0] == '/' || rest[0] == '\0') {
+        // "~" или "~/sub" - все обычные пользователи + остальные папки /home
+        // (rest остаётся со слэшем: home + "/sub")
+        struct passwd *pw;
+        setpwent();
+        while ((pw = getpwent()) != NULL) {
+            // как в лоадере: uid >= 1000 и home строго в /home/
+            if (pw->pw_uid >= 1000 && pw->pw_dir &&
+                strncmp(pw->pw_dir, "/home/", 6) == 0) {
+                int before = g_folders.count;
+                add_user_home(pw->pw_dir, rest);
+                *added += g_folders.count - before;
             }
         }
-        closedir(d);
+        endpwent();
+
+        DIR *d = opendir("/home");
+        if (d) {
+            struct dirent *de;
+            while ((de = readdir(d)) != NULL) {
+                if (de->d_name[0] == '.') {
+                    continue;
+                }
+                char hpath[MAX_TOKEN_LEN];
+                snprintf(hpath, sizeof(hpath), "/home/%s", de->d_name);
+                struct stat st;
+                if (stat(hpath, &st) == 0 && S_ISDIR(st.st_mode)) {
+                    int before = g_folders.count;
+                    add_user_home(hpath, rest);
+                    *added += g_folders.count - before;
+                }
+            }
+            closedir(d);
+        }
+        return 0;
     }
+
+    // "~user..." - как в лоадере: подшаблон целиком приклеивается к home
+    // без вставки слэша (путь вида home+"user/sub"); проверяем существование.
+    char full[MAX_TOKEN_LEN];
+    const char *home = NULL;
+    char uname[256];
+    // имя пользователя до первого '/'
+    const char *slash = strchr(rest, '/');
+    size_t ulen = slash ? (size_t)(slash - rest) : strlen(rest);
+    if (ulen == 0 || ulen >= sizeof(uname)) {
+        return 0;
+    }
+    memcpy(uname, rest, ulen);
+    uname[ulen] = '\0';
+    struct passwd *pw = getpwnam(uname);
+    if (pw && pw->pw_dir && pw->pw_dir[0]) {
+        home = pw->pw_dir;
+    }
+    if (!home) {
+        char full[MAX_TOKEN_LEN];
+        snprintf(full, sizeof(full), "~%s", rest);
+        note_missing("template user has no home", full);
+        return 0;
+    }
+    snprintf(full, sizeof(full), "%s%s", home, rest);
+    struct stat st;
+    if (stat(full, &st) != 0 || !S_ISDIR(st.st_mode)) {
+        note_missing("home variant does not exist", full);
+        return 0;
+    }
+    *added = add_folder_unique(&g_folders, full);
+    return 0;
 }
 
 // ============================================================================
-// ПАРСИНГ КОНФИГА (как в лоадере)
+// ПАРСИНГ КОНФИГА (как в лоадере: папка - только первый токен)
 // ============================================================================
 
 static int next_token(const char **p, char *out, size_t outsz)
@@ -198,22 +272,24 @@ static int line_is_empty(const char *s)
 }
 
 // Возвращает 0 при успехе, -1 если файл не открылся.
-static int parse_config(const char *cfg_path, int *enabled, struct folder_list *l)
+static int parse_config(const char *cfg_path, int *enabled)
 {
     *enabled = 0;
-    l->count = 0;
+    g_folders.count = 0;
+    memset(&g_stats, 0, sizeof(g_stats));
 
     FILE *f = fopen(cfg_path, "r");
     if (!f) {
+        syslog(LOG_ERR, "cannot open config %s: %s", cfg_path, strerror(errno));
         return -1;
     }
 
     char line[MAX_LINE_LEN];
     char tok[MAX_TOKEN_LEN];
-    int line_num = 0;
+    int lineno = 0;
 
     while (fgets(line, sizeof(line), f) != NULL) {
-        line_num++;
+        lineno++;
         if (line_is_empty(line)) {
             continue;
         }
@@ -223,7 +299,7 @@ static int parse_config(const char *cfg_path, int *enabled, struct folder_list *
         }
 
         if (strncmp(tok, "enable", 6) == 0) {
-            // формат допускает "enable = yes" / "enable=yes" - пропускаем '='
+            // формат допускает "enable = yes" - пропускаем '='
             if (next_token(&p, tok, sizeof(tok)) && strcmp(tok, "=") == 0) {
                 next_token(&p, tok, sizeof(tok));
             }
@@ -234,52 +310,41 @@ static int parse_config(const char *cfg_path, int *enabled, struct folder_list *
             continue;
         }
 
-        if (strcmp(tok, "protect") == 0) {
-            int before = l->count;
+        if (strcmp(tok, "protect") == 0 || strcmp(tok, "scan_mount") == 0) {
+            g_stats.directives++;
+            int added = 0;
+            // папка - ТОЛЬКО первый токен (как в лоадере), остальное - программы
             if (next_token(&p, tok, sizeof(tok))) {
                 if (strcmp(tok, "=") == 0) {
                     next_token(&p, tok, sizeof(tok));
                 }
                 if (tok[0] != '\0') {
-                    expand_pattern(tok, l);
-                    if (g_diag) {
-                        syslog(LOG_INFO, "[DIAG] line %d: protect '%s' -> %d path(s)",
-                               line_num, tok, l->count - before);
+                    expand_pattern(tok, &added);
+                    if (added == 0) {
+                        syslog(LOG_INFO,
+                               "directive line %d matches no existing folder: %s",
+                               lineno, tok);
+                    } else if (getenv("APP_SEC_DIAG")) {
+                        syslog(LOG_INFO,
+                               "[DIAG] line %d: '%s' -> +%d path(s)",
+                               lineno, tok, added);
                     }
                 } else {
-                    syslog(LOG_WARNING, "[WARNING] config %s line %d: directive without path",
-                           cfg_path, line_num);
+                    syslog(LOG_WARNING,
+                           "[WARNING] directive without path at line %d in %s",
+                           lineno, cfg_path);
                 }
             } else {
-                syslog(LOG_WARNING, "[WARNING] config %s line %d: directive without path",
-                       cfg_path, line_num);
+                syslog(LOG_WARNING,
+                       "[WARNING] directive without path at line %d in %s",
+                       lineno, cfg_path);
             }
             continue;
         }
 
-        if (strcmp(tok, "scan_mount") == 0) {
-            int before = l->count;
-            if (next_token(&p, tok, sizeof(tok))) {
-                if (strcmp(tok, "=") == 0) {
-                    next_token(&p, tok, sizeof(tok));
-                }
-                if (tok[0] != '\0') {
-                    expand_pattern(tok, l);
-                    if (g_diag) {
-                        syslog(LOG_INFO, "[DIAG] line %d: scan_mount '%s' -> %d path(s)",
-                               line_num, tok, l->count - before);
-                    }
-                } else {
-                    syslog(LOG_WARNING, "[WARNING] config %s line %d: directive without path",
-                           cfg_path, line_num);
-                }
-            }
-            continue;
-        }
-
-        if (g_diag) {
-            syslog(LOG_INFO, "[DIAG] line %d: unknown directive '%s'", line_num, tok);
-        }
+        g_stats.unknown++;
+        syslog(LOG_WARNING, "[WARNING] unknown directive '%s' at line %d in %s",
+               tok, lineno, cfg_path);
     }
 
     fclose(f);
@@ -321,7 +386,6 @@ static void get_desktop_dir(char *buf, size_t size)
             }
             char val[1024];
             if (sscanf(eq + 1, " %1023[^\n]", val) == 1) {
-                // снять кавычки
                 size_t vlen = strlen(val);
                 if (vlen >= 2 && val[0] == '"' && val[vlen - 1] == '"') {
                     val[vlen - 1] = '\0';
@@ -329,9 +393,7 @@ static void get_desktop_dir(char *buf, size_t size)
                 }
                 if (strncmp(val, "$HOME", 5) == 0) {
                     snprintf(buf, size, "%s%s", home, val + 5);
-                } else if (val[0] == '\0') {
-                    buf[0] = '\0';
-                } else {
+                } else if (val[0] != '\0') {
                     snprintf(buf, size, "%s", val);
                 }
                 break;
@@ -350,90 +412,91 @@ static void get_desktop_dir(char *buf, size_t size)
                 snprintf(buf, size, "%s", home);
             }
         }
-    }
-
-    // если итоговый путь - сам home и он не существует (контейнер), пробуем /tmp
-    if (stat(buf, &st) != 0) {
-        snprintf(buf, size, "/tmp");
+    } else if (stat(buf, &st) != 0 || !S_ISDIR(st.st_mode)) {
+        snprintf(buf, size, "%s/Desktop", home);
+        if (stat(buf, &st) != 0 || !S_ISDIR(st.st_mode)) {
+            snprintf(buf, size, "%s", home);
+        }
     }
 }
 
-static void write_desktop_log(const char *path)
+static void timestamp_now(char *buf, size_t size)
 {
-    char dir[PATH_MAX];
-    get_desktop_dir(dir, sizeof(dir));
-    if (dir[0] == '\0') {
-        return;
-    }
-
-    char logfile[PATH_MAX];
-    int n = snprintf(logfile, sizeof(logfile), "%s/%s", dir, LOG_NAME);
-    if (n < 0 || n >= (int)sizeof(logfile)) {
-        return;
-    }
-
-    FILE *f = fopen(logfile, "a");
-    if (!f) {
-        syslog(LOG_WARNING, "[WARNING] cannot write desktop log: %s (errno=%d)",
-               logfile, errno);
-        return;
-    }
-
     time_t t = time(NULL);
-    struct tm tm;
-    localtime_r(&t, &tm);
-    fprintf(f, "[%04d-%02d-%02d %02d:%02d:%02d] ERROR: folder is readable: %s\n",
-            tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday,
-            tm.tm_hour, tm.tm_min, tm.tm_sec, path);
-    fclose(f);
+    struct tm tmv;
+    localtime_r(&t, &tmv);
+    strftime(buf, size, "[%Y-%m-%d %H:%M:%S]", &tmv);
+}
+
+static FILE *g_logf = NULL;
+
+// Пишем в syslog И на рабочий стол одной функцией.
+static void err_log(const char *fmt, ...)
+{
+    char msg[1024];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(msg, sizeof(msg), fmt, ap);
+    va_end(ap);
+
+    syslog(LOG_ERR, "%s", msg);
+
+    if (g_logf) {
+        char ts[64];
+        timestamp_now(ts, sizeof(ts));
+        fprintf(g_logf, "%s %s\n", ts, msg);
+        fflush(g_logf);
+    }
 }
 
 // ============================================================================
-// СКАН
+// СКАНИРОВАНИЕ
 // ============================================================================
 
 static void scan_folders(void)
 {
-    int readable = 0, eperm = 0, eacces = 0, enoent = 0, other = 0;
+    int eperm = 0, eacces = 0, enoent = 0, other = 0, readable = 0;
 
     for (int i = 0; i < g_folders.count; i++) {
-        const char *path = g_folders.paths[i];
-        DIR *d = opendir(path);
+        errno = 0;
+        DIR *d = opendir(g_folders.paths[i]);
         if (d) {
+            // прочитать содержимое - для точности "попытка чтения"
+            while (readdir(d) != NULL) {
+            }
             closedir(d);
             readable++;
-            syslog(LOG_ERR, "ERROR: folder is readable: %s", path);
-            write_desktop_log(path);
+            err_log("ERROR: folder is readable: %s", g_folders.paths[i]);
             continue;
         }
-        switch (errno) {
-        case ENOENT:
-            enoent++;
-            syslog(LOG_INFO, "folder from config does not exist: %s", path);
-            break;
-        case EACCES:
-            eacces++;
-            break;
-        case EPERM:
+        int e = errno;
+        if (e == EPERM) {
             eperm++;
-            break;
-        default:
+        } else if (e == EACCES) {
+            eacces++;
+        } else if (e == ENOENT) {
+            enoent++;
+        } else {
             other++;
-            syslog(LOG_INFO, "folder open failed: %s (errno=%d)", path, errno);
-            break;
+            syslog(LOG_INFO, "folder open failed (%s): %s",
+                   strerror(e), g_folders.paths[i]);
         }
     }
 
     syslog(LOG_INFO,
-           "checked %d folders, readable: %d, skipped: EPERM=%d EACCES=%d ENOENT=%d other=%d",
-           g_folders.count, readable, eperm, eacces, enoent, other);
+           "checked %d folders, readable: %d, skipped: EPERM=%d EACCES=%d ENOENT=%d other=%d; parsed: directives=%d dropped=%d unknown=%d",
+           g_folders.count, readable, eperm, eacces, enoent, other,
+           g_stats.directives, g_stats.dropped, g_stats.unknown);
+    // ЯВНЫЙ счётчик несуществующих папок
+    syslog(LOG_INFO, "nonexistent folders: %d (see 'does not exist' lines above; parser dropped=%d)",
+           g_stats.dropped, g_stats.dropped);
 }
 
 // ============================================================================
-// MAIN
+// СИГНАЛЫ И MAIN
 // ============================================================================
 
-static void signal_handler(int sig)
+static void on_term(int sig)
 {
     (void)sig;
     keep_running = 0;
@@ -443,40 +506,58 @@ int main(int argc, char **argv)
 {
     const char *cfg = (argc > 1) ? argv[1] : DEFAULT_CONFIG_PATH;
 
-    g_diag = (getenv("APP_DATA_SEC_MONITOR_DIAG") != NULL);
+    signal(SIGTERM, on_term);
+    signal(SIGINT, on_term);
 
-    openlog("app_data_sec_monitor", LOG_PID | LOG_CONS, LOG_DAEMON);
-    syslog(LOG_INFO, "monitor %s started, config: %s, interval: %d s",
-           VERSION, cfg, SCAN_INTERVAL_SECONDS);
-
-    signal(SIGINT, signal_handler);
-    signal(SIGTERM, signal_handler);
-
-    g_folders.paths = malloc(sizeof(char[MAX_TOKEN_LEN]) * MAX_FOLDERS);
+    g_folders.paths = calloc(MAX_FOLDERS, MAX_TOKEN_LEN);
     if (!g_folders.paths) {
-        syslog(LOG_ERR, "cannot allocate folder list");
-        closelog();
+        fprintf(stderr, "out of memory\n");
         return 1;
     }
-    g_folders.count = 0;
+
+    openlog(LOG_PROG, LOG_PID | LOG_CONS, LOG_DAEMON);
+
+    char desk[PATH_MAX * 2];
+    get_desktop_dir(desk, sizeof(desk));
+    char logpath[PATH_MAX * 2 + 128];
+    int lp = snprintf(logpath, sizeof(logpath), "%s/%s", desk, LOG_NAME);
+    if (lp < 0 || (size_t)lp >= sizeof(logpath)) {
+        snprintf(logpath, sizeof(logpath), "%s/%s", "/tmp", LOG_NAME);
+    }
+
+    syslog(LOG_INFO, "monitor %s started, config: %s, interval: %d s, log: %s",
+           VERSION, cfg, SCAN_INTERVAL_SECONDS, logpath);
 
     while (keep_running) {
         int enabled = 0;
-        if (parse_config(cfg, &enabled, &g_folders) != 0) {
-            syslog(LOG_ERR, "cannot read config: %s (errno=%d)", cfg, errno);
-        } else if (!enabled) {
-            syslog(LOG_INFO, "monitoring disabled by config (enable)");
+        g_stats.missing_logged = 0;
+        g_missing_seen_count = 0;
+        if (parse_config(cfg, &enabled) == 0) {
+            if (!enabled) {
+                syslog(LOG_INFO, "monitoring disabled by config (enable)");
+            } else {
+                g_logf = fopen(logpath, "a");
+                if (!g_logf) {
+                    syslog(LOG_WARNING, "cannot open log file %s: %s",
+                           logpath, strerror(errno));
+                }
+                scan_folders();
+                if (g_logf) {
+                    fclose(g_logf);
+                    g_logf = NULL;
+                }
+            }
         } else {
-            scan_folders();
+            syslog(LOG_ERR, "config %s unreadable, cycle skipped", cfg);
         }
 
+        // сон с проверкой флага выхода
         for (int s = 0; s < SCAN_INTERVAL_SECONDS && keep_running; s++) {
             sleep(1);
         }
     }
 
-    syslog(LOG_INFO, "monitor stopped");
+    syslog(LOG_INFO, "monitor %s stopped", VERSION);
     closelog();
-    free(g_folders.paths);
     return 0;
 }
