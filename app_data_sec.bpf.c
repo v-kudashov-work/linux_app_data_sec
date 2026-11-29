@@ -46,7 +46,7 @@ struct protected_folder_config {
 struct inode_key {
     __u64 dev;
     __u64 inode;
-} __attribute__((packed));
+};
 
 #define INODE_KEY_NOT_FOUND (struct inode_key){ .dev = 0, .inode = 0 }
 
@@ -57,21 +57,6 @@ struct {
     __type(key, struct inode_key);
     __type(value, struct protected_folder_config);
 } folder_config_map SEC(".maps");
-
-// Значение: массив разрешенных программ одной папки (одно значение на папку)
-struct folder_allowed_val {
-    __u32 count;
-    __u32 _pad;     // явное выравнивание массива на 8 байт (в дополнение к packed)
-    struct inode_key progs[MAX_ALLOWED_PROGRAMS];
-} __attribute__((packed));
-
-// Карта: inode папки -> массив разрешенных программ
-struct {
-    __uint(type, BPF_MAP_TYPE_HASH);
-    __uint(max_entries, MAX_PROTECTED_PATHS);
-    __type(key, struct inode_key);
-    __type(value, struct folder_allowed_val);
-} folder_allowed_programs_map SEC(".maps");
 
 // Карта: включён ли модуль (1 - включен, 0 или пусто - выключен)
 struct {
@@ -115,6 +100,23 @@ struct {
     __type(key, __u32);
     __type(value, struct btrfs_off);
 } btrfs_off_map SEC(".maps");
+
+// Композитный ключ: программа разрешена в конкретной папке
+struct prog_key {
+    __u64 folder_dev;
+    __u64 folder_inode;
+    __u64 prog_dev;
+    __u64 prog_inode;
+};
+
+// Карта: (папка, программа) -> разрешение. O(1) вместо цикла по 200.
+struct {
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __uint(max_entries, MAX_PROTECTED_PATHS * MAX_ALLOWED_PROGRAMS);
+    __uint(map_flags, BPF_F_NO_PREALLOC);
+    __type(key, struct prog_key);
+    __type(value, __u8);
+} folder_allowed_programs_map SEC(".maps");
 
 // ============ ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ ============
 
@@ -406,7 +408,25 @@ static __always_inline struct task_struct *get_parent_task(struct task_struct *t
     return parent;
 }
 
-// Проверка, является ли процесс разрешенным для конкретной папки
+// Есть ли программа в списке разрешённых папки. Имя функции оставьте то,
+// которое у вас сейчас, чтобы не менять места вызова.
+static __always_inline int is_prog_allowed(const struct inode_key *folder,
+                                           const struct inode_key *exe)
+{
+    struct prog_key pk = {
+            .folder_dev   = folder->dev,
+            .folder_inode = folder->inode,
+            .prog_dev     = exe->dev,
+            .prog_inode   = exe->inode,
+    };
+    return bpf_map_lookup_elem(&folder_allowed_programs_map, &pk) != NULL;
+}
+
+// Проверка, является ли процесс разрешенным для конкретной папки.
+// Одиночная проверка exe-файла процесса; обход дерева процессов (16 уровней)
+// выполняет вызывающая is_allowed_process_tree_for_folder(). Вложенный обход
+// убран: раньше было 16x16 итераций, теперь максимум 16 всего.
+// Пустой список разрешённых = запрет всем: lookup в карте не найдёт ни одного ключа.
 static __always_inline int is_allowed_for_folder(struct task_struct *task, __u64 folder_dev, __u64 folder_inode)
 {
     if (!task || folder_inode == 0) {
@@ -415,42 +435,12 @@ static __always_inline int is_allowed_for_folder(struct task_struct *task, __u64
 
     struct inode_key f_key = { .dev = folder_dev, .inode = folder_inode };
 
-    struct folder_allowed_val *allowed = bpf_map_lookup_elem(&folder_allowed_programs_map, &f_key);
-    if (!allowed || allowed->count == 0) {
+    struct inode_key exe_inode = get_process_exe_inode(task);
+    if (exe_inode.inode == 0) {
         return 0;
     }
 
-    struct task_struct *current_task = task;
-
-//    #pragma unroll
-    for (int depth = 0; depth < MAX_DEPTH_FOR_APP; depth++) {
-        if (!current_task) {
-            break;
-        }
-
-        struct inode_key exe_inode = get_process_exe_inode(current_task);
-        if (exe_inode.inode == 0) {
-            current_task = get_parent_task(current_task);
-            continue;
-        }
-
-//        #pragma unroll
-        for (int i = 0; i < MAX_ALLOWED_PROGRAMS; i++) {
-            if (i >= allowed->count) {
-                break;
-            }
-
-            if (allowed->progs[i].inode != 0
-                && allowed->progs[i].inode == exe_inode.inode
-                && allowed->progs[i].dev == exe_inode.dev) {
-                return 1;
-            }
-        }
-
-        current_task = get_parent_task(current_task);
-    }
-
-    return 0;
+    return is_prog_allowed(&f_key, &exe_inode);
 }
 
 // Получение пути к исполняемому файлу процесса для лога (с обходом дерева процессов)

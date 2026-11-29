@@ -104,15 +104,14 @@ static void log_to_syslog(int priority, const char *format, ...) {
 struct inode_key {
     __u64 dev;
     __u64 inode;
-} __attribute__((packed));
+};
 
-// Значение карты folder_allowed_programs_map: массив программ одной папки.
-// Лейаут обязан совпадать с BPF-версией: явный _pad и packed (выравнивание progs на 8)
-struct folder_allowed_val {
-    __u32 count;
-    __u32 _pad;
-    struct inode_key progs[MAX_ALLOWED];
-} __attribute__((packed));
+struct prog_key {
+    __u64 folder_dev;
+    __u64 folder_inode;
+    __u64 prog_dev;
+    __u64 prog_inode;
+};
 
 // DEV: конфиг папки теперь содержит dev
 struct protected_folder_config {
@@ -444,11 +443,13 @@ static int scan_home_for_template(const char *subpath, char **found_paths, int m
 }
 
 // ============================================================================
-// ХЕЛПЕР: ЗНАЧЕНИЕ КАРТЫ ПРОГРАММ ПИШЕТСЯ ЦЕЛИКОМ ИЗ ENTRIES
+// ХЕЛПЕР: КАРТА ПРОГРАММ НА КОМПОЗИТНОМ КЛЮЧЕ (папка, программа)
 // ============================================================================
 
-// Атомарно перезаписывает folder_allowed_programs_map для папки значением,
-// собранным из локального состояния. Карта всегда является зеркалом entries.
+// Вставляет (upsert) ключ (папка, программа) для каждой программы из entries.
+// Удаление ключей выполняют: remove_program_from_entry /
+// disable_program_from_ebpf (точечный delete), remove_folder_from_entries
+// и clear_all_entries (обход get_next_key).
 static int update_folder_programs_in_bpf(struct bpf_object *obj, const struct protect_entry *entry)
 {
     if (!obj || !entry) {
@@ -465,25 +466,96 @@ static int update_folder_programs_in_bpf(struct bpf_object *obj, const struct pr
         return -1;
     }
 
-    struct folder_allowed_val val;
-    memset(&val, 0, sizeof(val));
     int n = entry->allowed_count;
     if (n > MAX_ALLOWED) {
         n = MAX_ALLOWED;
     }
-    val.count = (__u32)n;
+
+    __u8 val = 1;
     for (int j = 0; j < n; j++) {
-        val.progs[j].dev = entry->allowed_devs[j];
-        val.progs[j].inode = entry->allowed_inodes[j];
+        if (entry->allowed_inodes[j] == 0) {
+            continue; // слот выключен (disable): ключа в карте быть не должно
+        }
+        struct prog_key pkey = {
+                .folder_dev   = entry->dev,
+                .folder_inode = entry->inode,
+                .prog_dev     = entry->allowed_devs[j],
+                .prog_inode   = entry->allowed_inodes[j],
+        };
+        if (bpf_map_update_elem(fd, &pkey, &val, BPF_ANY) != 0) {
+            SYSLOG_ERR("Failed to update folder_allowed_programs_map: errno=%d", errno);
+            return -1;
+        }
+    }
+    return 0;
+}
+
+// Точечное удаление одного ключа (папка, программа)
+static int delete_program_key_from_bpf(struct bpf_object *obj,
+                                       __u64 folder_dev, __u64 folder_inode,
+                                       __u64 prog_dev, __u64 prog_inode)
+{
+    if (!obj || prog_inode == 0) {
+        return -1;
     }
 
-    struct inode_key fkey = {
-            .dev = entry->dev,
-            .inode = entry->inode,
-    };
-    if (bpf_map_update_elem(fd, &fkey, &val, BPF_ANY) != 0) {
-        SYSLOG_ERR("Failed to update folder_allowed_programs_map: errno=%d", errno);
+    struct bpf_map *map = bpf_object__find_map_by_name(obj, "folder_allowed_programs_map");
+    if (!map) {
         return -1;
+    }
+    int fd = bpf_map__fd(map);
+    if (fd < 0) {
+        return -1;
+    }
+
+    struct prog_key pkey = {
+            .folder_dev   = folder_dev,
+            .folder_inode = folder_inode,
+            .prog_dev     = prog_dev,
+            .prog_inode   = prog_inode,
+    };
+    if (bpf_map_delete_elem(fd, &pkey) != 0 && errno != ENOENT) {
+        SYSLOG_ERR("Failed to delete program key: errno=%d", errno);
+        return -1;
+    }
+    return 0;
+}
+
+// Удаляет ВСЕ ключи папки из folder_allowed_programs_map (обход get_next_key).
+// Каждый шаг либо снимает ключ папки, либо сдвигает cur на чужой ключ,
+// поэтому цикл ограничен числом ключей карты.
+static int delete_folder_keys_from_bpf(struct bpf_object *obj, __u64 folder_dev, __u64 folder_inode)
+{
+    if (!obj) {
+        return -1;
+    }
+
+    struct bpf_map *map = bpf_object__find_map_by_name(obj, "folder_allowed_programs_map");
+    if (!map) {
+        return -1;
+    }
+    int fd = bpf_map__fd(map);
+    if (fd < 0) {
+        return -1;
+    }
+
+    struct prog_key cur, next;
+    int have_cur = 0;
+    long guard = (long)MAX_PATHS * MAX_ALLOWED; // не больше общего числа ключей карты
+
+    while (guard-- > 0) {
+        int r = have_cur
+                ? bpf_map_get_next_key(fd, &cur, &next)
+                : bpf_map_get_next_key(fd, NULL, &next);
+        if (r != 0) {
+            break; // ENOENT: ключи папки закончились
+        }
+        if (next.folder_dev == folder_dev && next.folder_inode == folder_inode) {
+            bpf_map_delete_elem(fd, &next); // cur не двигаем: get_next_key вернёт следующий
+        } else {
+            cur = next;
+            have_cur = 1;
+        }
     }
     return 0;
 }
@@ -598,6 +670,13 @@ static int remove_program_from_entry(struct bpf_object *obj, int entry_idx, int 
     char prog_path[MAX_PATH_LEN];
     safe_strcpy(prog_path, entries[entry_idx].allowed_paths[prog_idx], MAX_PATH_LEN);
 
+    // Точечно снимаем ключ (папка, программа) из карты
+    if (obj) {
+        delete_program_key_from_bpf(obj, entries[entry_idx].dev,
+                                    entries[entry_idx].inode,
+                                    program_dev, program_inode);
+    }
+
     for (int i = prog_idx; i < entries[entry_idx].allowed_count - 1; i++) {
         entries[entry_idx].allowed_devs[i] = entries[entry_idx].allowed_devs[i + 1];
         entries[entry_idx].allowed_inodes[i] = entries[entry_idx].allowed_inodes[i + 1];
@@ -639,7 +718,12 @@ static int disable_program_from_ebpf(struct bpf_object *obj, int entry_idx, int 
     SYSLOG_INFO_D("  Program: %s (dev: %lu, inode: %lu)",
                   entries[entry_idx].allowed_paths[prog_idx], (unsigned long)program_dev, (unsigned long)program_inode);
 
-    // Сбрасываем слот, затем перезаписываем значение карты целиком из entries
+    // Точечно снимаем ключ (папка, программа) из карты, затем сбрасываем слот
+    if (obj) {
+        delete_program_key_from_bpf(obj, entries[entry_idx].dev,
+                                    entries[entry_idx].inode,
+                                    program_dev, program_inode);
+    }
     entries[entry_idx].allowed_inodes[prog_idx] = 0;
     entries[entry_idx].allowed_devs[prog_idx] = 0;   // DEV: сбрасываем и dev
 
@@ -693,22 +777,9 @@ static int remove_folder_from_entries(struct bpf_object *obj, int entry_idx) {
             }
         }
 
-        // Удаляем значение папки из карты программ одним delete
-        map = bpf_object__find_map_by_name(obj, "folder_allowed_programs_map");
-        if (map) {
-            int fd = bpf_map__fd(map);
-            if (fd >= 0) {
-                struct inode_key pkey = {
-                        .dev = folder_dev,
-                        .inode = folder_inode,
-                };
-                if (bpf_map_delete_elem(fd, &pkey) < 0) {
-                    SYSLOG_ERR("  Failed to remove folder from folder_allowed_programs_map");
-                } else {
-                    SYSLOG_INFO_D("  Folder removed from folder_allowed_programs_map");
-                }
-            }
-        }
+        // Удаляем ВСЕ ключи (папка, программа) из карты программ
+        delete_folder_keys_from_bpf(obj, folder_dev, folder_inode);
+        SYSLOG_INFO_D("  Folder keys removed from folder_allowed_programs_map");
     }
 
     // Удаляем из entries (сдвигаем)
@@ -794,6 +865,23 @@ static int clear_all_entries(struct bpf_object *obj) {
     }
 
     entry_count = 0;
+
+    // Дозачистка карты программ целиком (страховка от "хвостов"):
+    // всегда спрашиваем первый ключ и удаляем его, пока карта не опустеет
+    if (obj) {
+        struct bpf_map *map = bpf_object__find_map_by_name(obj, "folder_allowed_programs_map");
+        if (map) {
+            int fd = bpf_map__fd(map);
+            if (fd >= 0) {
+                struct prog_key next;
+                long guard = (long)MAX_PATHS * MAX_ALLOWED;
+                while (guard-- > 0 && bpf_map_get_next_key(fd, NULL, &next) == 0) {
+                    bpf_map_delete_elem(fd, &next);
+                }
+            }
+        }
+    }
+
     SYSLOG_INFO("All entries cleared");
     return 0;
 }
@@ -1193,6 +1281,26 @@ static int parse_config_to_temp(struct protect_entry **temp_entries, int *temp_c
     return 0;
 }
 
+
+static int write_allowed_to_map(int map_fd, const struct protect_entry *e)
+{
+    __u8 one = 1;
+    int n = 0;
+    for (int i = 0; i < e->allowed_count && i < MAX_ALLOWED; i++) {
+        if (e->allowed_inodes[i] == 0)
+            continue;
+        struct prog_key pk = {
+                .folder_dev   = e->dev,
+                .folder_inode = e->inode,
+                .prog_dev     = e->allowed_devs[i],
+                .prog_inode   = e->allowed_inodes[i],
+        };
+        if (bpf_map_update_elem(map_fd, &pk, &one, BPF_ANY) == 0)
+            n++;
+    }
+    return n;
+}
+
 // ============================================================================
 // ЗАГРУЗКА ОДНОЙ ЗАПИСИ (для новых папок из шаблонов)
 // ============================================================================
@@ -1347,7 +1455,13 @@ static int scan_all_entries(struct bpf_object *obj) {
             } else if (exists &&
                        (entries[i].allowed_devs[j] != ik.dev ||
                         entries[i].allowed_inodes[j] != ik.inode)) {
-                // Программа пересоздана
+                // Программа пересоздана: снимаем старый ключ (папка, старая программа),
+                // иначе он останется в карте и будет продолжать разрешать старый inode
+                if (obj) {
+                    delete_program_key_from_bpf(obj, entries[i].dev, entries[i].inode,
+                                                entries[i].allowed_devs[j],
+                                                entries[i].allowed_inodes[j]);
+                }
                 SYSLOG_INFO_D("  Program recreated: %s (old dev: %lu inode: %lu, new dev: %lu inode: %lu)",
                               program_path,
                               (unsigned long)entries[i].allowed_devs[j],
