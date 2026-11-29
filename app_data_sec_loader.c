@@ -31,7 +31,7 @@
 #define PID_FILE "/run/app_data_sec_loader.pid"
 #define MAX_LINE_LEN 1024
 #define MAX_PATHS 5000
-#define MAX_ALLOWED 20
+#define MAX_ALLOWED 200
 #define MAX_PATH_LEN 256
 #define CHECK_INTERVAL 5
 #define RETRY_INTERVAL 15
