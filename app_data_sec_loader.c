@@ -240,9 +240,9 @@ static int fill_btrfs_offsets(struct bpf_object *obj)
 
     struct btf *btf = btf__load_module_btf("btrfs", base);
     if (!btf) {
-        SYSLOG_WARN("Module BTF 'btrfs' unavailable, fallback to sb->s_dev");
+        SYSLOG_WARN("Module BTF 'btrfs' unavailable: folders on btrfs will NOT be protected");
         btf__free(base);
-        return 0;   // офсеты нулевые -> BPF откатится на sb->s_dev
+        return 0;   /* офсеты нулевые: BPF вернёт -1 для btrfs, защиты не будет */
     }
 
     int r1 = btf_member_offset(btf, "btrfs_inode", "vfs_inode");
@@ -253,7 +253,7 @@ static int fill_btrfs_offsets(struct bpf_object *obj)
     btf__free(base);
 
     if (r1 < 0 || r2 < 0 || r3 < 0) {
-        SYSLOG_WARN("btrfs fields not found in module BTF, fallback to sb->s_dev");
+        SYSLOG_WARN("btrfs fields not found in module BTF: folders on btrfs will NOT be protected");
         return 0;
     }
 
@@ -1137,9 +1137,10 @@ static int parse_config_to_temp(struct protect_entry **temp_entries, int *temp_c
                 found_count = scan_home_for_template(tmpl->subpath, found_paths, MAX_PATHS);
             }
 
-            for (int i = 0; i < found_count && new_entry_count < MAX_PATHS; i++) {
+            int fi;
+            for (fi = 0; fi < found_count && new_entry_count < MAX_PATHS; fi++) {
                 struct protect_entry *entry = &(*temp_entries)[new_entry_count];
-                safe_strcpy(entry->path, found_paths[i], sizeof(entry->path));
+                safe_strcpy(entry->path, found_paths[fi], sizeof(entry->path));
 
                 // DEV: получаем пару dev+inode для папки
                 struct inode_key ik;
@@ -1171,7 +1172,11 @@ static int parse_config_to_temp(struct protect_entry **temp_entries, int *temp_c
                 }
 
                 new_entry_count++;
-                free(found_paths[i]);
+                free(found_paths[fi]);
+            }
+            /* ФИКС(1): освобождаем пути, не вошедшие из-за лимита MAX_PATHS */
+            for (; fi < found_count; fi++) {
+                free(found_paths[fi]);
             }
         }
     }
@@ -1450,6 +1455,8 @@ static void perform_full_scan(struct bpf_object *obj) {
             entries[i].dev = ik.dev;
             entries[i].inode = ik.inode;
             entries[i].is_active = 1;
+            SYSLOG_INFO_D("New folder found: %s (dev: %lu, inode: %lu)",
+                          entries[i].path, (unsigned long)ik.dev, (unsigned long)ik.inode);
             /* папка уже в entries — достаточно записать карты */
             struct bpf_map *map = bpf_object__find_map_by_name(obj, "folder_config_map");
             if (map) {
@@ -1467,6 +1474,12 @@ static void perform_full_scan(struct bpf_object *obj) {
             update_folder_programs_in_bpf(obj, &entries[i]);
             changed = 1;
         } else if (entries[i].dev != ik.dev || entries[i].inode != ik.inode) {
+            SYSLOG_INFO_D("Folder recreated: %s (old dev: %lu inode: %lu, new dev: %lu inode: %lu)",
+                          entries[i].path,
+                          (unsigned long)entries[i].dev,
+                          (unsigned long)entries[i].inode,
+                          (unsigned long)ik.dev,
+                          (unsigned long)ik.inode);
             struct protect_entry saved;
             memcpy(&saved, &entries[i], sizeof(saved));
             remove_folder_from_entries(obj, i);
