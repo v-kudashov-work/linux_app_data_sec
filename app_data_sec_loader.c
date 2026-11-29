@@ -107,7 +107,7 @@ struct inode_key {
 } __attribute__((packed));
 
 // Значение карты folder_allowed_programs_map: массив программ одной папки.
-// Лейаут обязан совпадать с BPF-версией: явный _pad вместо packed (выравнивание progs на 8)
+// Лейаут обязан совпадать с BPF-версией: явный _pad и packed (выравнивание progs на 8)
 struct folder_allowed_val {
     __u32 count;
     __u32 _pad;

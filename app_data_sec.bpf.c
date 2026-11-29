@@ -61,7 +61,7 @@ struct {
 // Значение: массив разрешенных программ одной папки (одно значение на папку)
 struct folder_allowed_val {
     __u32 count;
-    __u32 _pad;     // явное выравнивание массива на 8 байт (вместо packed)
+    __u32 _pad;     // явное выравнивание массива на 8 байт (в дополнение к packed)
     struct inode_key progs[MAX_ALLOWED_PROGRAMS];
 } __attribute__((packed));
 
