@@ -1281,26 +1281,6 @@ static int parse_config_to_temp(struct protect_entry **temp_entries, int *temp_c
     return 0;
 }
 
-
-static int write_allowed_to_map(int map_fd, const struct protect_entry *e)
-{
-    __u8 one = 1;
-    int n = 0;
-    for (int i = 0; i < e->allowed_count && i < MAX_ALLOWED; i++) {
-        if (e->allowed_inodes[i] == 0)
-            continue;
-        struct prog_key pk = {
-                .folder_dev   = e->dev,
-                .folder_inode = e->inode,
-                .prog_dev     = e->allowed_devs[i],
-                .prog_inode   = e->allowed_inodes[i],
-        };
-        if (bpf_map_update_elem(map_fd, &pk, &one, BPF_ANY) == 0)
-            n++;
-    }
-    return n;
-}
-
 // ============================================================================
 // ЗАГРУЗКА ОДНОЙ ЗАПИСИ (для новых папок из шаблонов)
 // ============================================================================
