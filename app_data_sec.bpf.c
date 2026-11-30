@@ -16,7 +16,7 @@
 #define VERSION_DATE "2026-11-30"
 
 #define MAX_PROTECTED_PATHS 5000
-#define MAX_ALLOWED_PROGRAMS 200
+#define MAX_ALLOWED_PROGRAMS 100
 // #define MAX_UNIQUE_SCRIPTS 10
 // #define MAX_SCRIPTS_PER_FOLDER 3
 #define MAX_DEPTH_FOR_APP 16
@@ -1042,12 +1042,14 @@ int BPF_PROG(block_path_rename, const struct path *old_dir, struct dentry *old_d
 SEC("lsm/inode_create")
 int BPF_PROG(block_inode_create, struct inode *dir, struct dentry *dentry, umode_t mode)
 {
+    if (!dentry) return 0;
     return check_access(dentry->d_parent, "INODE_CREATE", 1);
 }
 
 SEC("lsm/inode_mkdir")
 int BPF_PROG(block_inode_mkdir, struct inode *dir, struct dentry *dentry, umode_t mode)
 {
+    if (!dentry) return 0;
     return check_access(dentry->d_parent, "INODE_MKDIR", 1);
 }
 
