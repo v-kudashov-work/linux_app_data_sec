@@ -1653,6 +1653,7 @@ static void print_usage(const char *prog) {
     fprintf(stderr, "  -l, --log-level <0-2>  Set log level (0=off, 1=blocked only, 2=everything, default=1)\n");
     fprintf(stderr, "  -h, --help             Show this help\n");
     fprintf(stderr, "  --rescan               Send SIGUSR1 to running instance to trigger full scan\n");
+    fprintf(stderr, "  -v, --version          Show version and exit\n");
     fprintf(stderr, "\n");
     fprintf(stderr, "Configuration directives in %s:\n", CONFIG_PATH);
     fprintf(stderr, "  enable = yes|no          Enable/disable protection\n");
