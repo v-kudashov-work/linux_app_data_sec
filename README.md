@@ -300,8 +300,8 @@ sudo ./uninstall_app_data_sec.sh
 For the eBPF module
 ```text
     #define MAX_PROTECTED_PATHS 5000   - maximum number of protected folders
-    #define MAX_ALLOWED_PROGRAMS 20  - how many executable files are possible for each folder from MAX_PROTECTED_PATHS
-    #define MAX_DEPTH_FOR_APP 8 - maximum nesting level of executable file paths
+    #define MAX_ALLOWED_PROGRAMS 100  - how many executable files are possible for each folder from MAX_PROTECTED_PATHS
+    #define MAX_DEPTH_FOR_APP 16 - maximum nesting level of executable file paths
     #define MAX_DEPTH_FOR_PATH 64 - maximum nesting level of protected folder paths
     #define MAX_NAME_LEN_FOR_LOG 10 - for logging only, the maximum length of the file name
     #define MAX_LOG_PATH_LEN 128 - the maximum length of the path for logging the command to run the executable file
@@ -312,7 +312,7 @@ For the loader
 ```text
     #define MAX_LINE_LEN 1024 - maximum line length in the configuration file
     #define MAX_PATHS 5000  - maximum number of protected folders
-    #define MAX_ALLOWED 20 - how many executable files are possible for each folder from MAX_PROTECTED_PATHS
+    #define MAX_ALLOWED 100 - how many executable files are possible for each folder from MAX_PROTECTED_PATHS
     #define MAX_PATH_LEN 256 - maximum length of the path to a file or folder
     #define CHECK_INTERVAL 5 - the period of checking the config for changes
     #define RETRY_INTERVAL 15 - the period for checking files for availability or deletion
