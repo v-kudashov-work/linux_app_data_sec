@@ -301,7 +301,7 @@ sudo ./uninstall_app_data_sec.sh
 
 Для модуля eBPF
 ```text
-    #define MAX_PROTECTED_PATHS 5000   - максимальное количество защищаемых папок
+    #define MAX_PROTECTED_PATHS 3000   - максимальное количество защищаемых папок
     #define MAX_ALLOWED_PROGRAMS 100  - сколько исполняемых файлов возможно для каждой папки из MAX_PROTECTED_PATHS
     #define MAX_DEPTH_FOR_APP 16 - максимальный уровень вложенности путей исполняемых файлов
     #define MAX_DEPTH_FOR_PATH 64 - максимальный уровень вложенности путей защищаемых папок
@@ -313,7 +313,7 @@ sudo ./uninstall_app_data_sec.sh
 Для loader
 ```text
     #define MAX_LINE_LEN 1024 - максимальная длина строки в файле конфигурации
-    #define MAX_PATHS 5000  - максимальное количество защищаемых папок
+    #define MAX_PATHS 3000  - максимальное количество защищаемых папок
     #define MAX_ALLOWED 100 - сколько исполняемых файлов возможно для каждой папки из MAX_PROTECTED_PATHS
     #define MAX_PATH_LEN 256 - максимальная длинна пути к файлу или папке
     #define CHECK_INTERVAL 5 - период проверки конфига на наличие изменений
