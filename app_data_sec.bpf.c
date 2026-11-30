@@ -142,7 +142,7 @@ static __always_inline __u64 kernel_dev_to_user(__u32 sdev)
 }
 
 // Определение типа ФС по имени из super_block->s_type->name.
-// Возвращает: 2 = btrfs, 1 = ext4, 0 = другая ФС или ошибка чтения
+// Возвращает: 2 = btrfs, 1 = ext4, 3 = vboxsf, 0 = другая ФС
 static __always_inline int get_fs_type(struct super_block *sb)
 {
     // 1. Читаем сам указатель s_type (значение поля)
@@ -161,11 +161,11 @@ static __always_inline int get_fs_type(struct super_block *sb)
         return 0;
     }
 
-    // 3. Читаем имя ФС: не более 5 символов (+ терминатор)
-    char nm[6] = {};
+// 3. Читаем имя ФС: не более 6 символов (+ терминатор)
+    char nm[7] = {};
     bpf_probe_read_kernel_str(nm, sizeof(nm), name_ptr);
 
-    // 4. Сравнение: btrfs / ext4
+    // 4. Сравнение: btrfs / ext4 / vboxsf
     if (nm[0] == 'b' && nm[1] == 't' && nm[2] == 'r' &&
         nm[3] == 'f' && nm[4] == 's' && nm[5] == '\0') {
         return 2;
@@ -173,6 +173,10 @@ static __always_inline int get_fs_type(struct super_block *sb)
     if (nm[0] == 'e' && nm[1] == 'x' && nm[2] == 't' &&
         nm[3] == '4' && nm[4] == '\0') {
         return 1;
+    }
+    if (nm[0] == 'v' && nm[1] == 'b' && nm[2] == 'o' &&
+        nm[3] == 'x' && nm[4] == 's' && nm[5] == 'f' && nm[6] == '\0') {
+        return 3;
     }
 
     return 0;
@@ -237,6 +241,10 @@ static int get_inode_key(struct inode *inode, struct inode_key *out_key)
     else if (fst == 1) {
         // ext4 (fst == 1)
         // generic_fillattr() кладёт в st_dev ровно sb->s_dev
+        bpf_probe_read_kernel(&s_dev, sizeof(s_dev), &sb->s_dev);
+    }
+    else if (fst == 3) {
+        // vboxsf (shared folder VirtualBox): s_dev заполнен, как у ext4
         bpf_probe_read_kernel(&s_dev, sizeof(s_dev), &sb->s_dev);
     }
     else {
