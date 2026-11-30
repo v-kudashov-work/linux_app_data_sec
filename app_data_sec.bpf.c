@@ -12,8 +12,8 @@
 //#define EACCES 13
 //#endif
 
-#define VERSION "0.7.0"
-#define VERSION_DATE "2026-11-23"
+#define VERSION "0.7.1"
+#define VERSION_DATE "2026-11-30"
 
 #define MAX_PROTECTED_PATHS 5000
 #define MAX_ALLOWED_PROGRAMS 200
