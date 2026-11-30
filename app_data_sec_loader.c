@@ -969,12 +969,6 @@ static int sync_config_to_entries(struct bpf_object *obj,
                                       entries[j].path, entries[j].allowed_paths[k]);
                         remove_program_from_entry(obj, j, k);
                     }
-
-                    if (!prog_found) {
-                        SYSLOG_INFO_D("Removing program from %s: %s",
-                                      entries[j].path, entries[j].allowed_paths[k]);
-                        remove_program_from_entry(obj, j, k);
-                    }
                 }
                 break;
             }
@@ -2113,6 +2107,8 @@ int main(int argc, char **argv) {
             closelog();
             return 0;
         } else if (strcmp(argv[i], "-v") == 0 || strcmp(argv[i], "--version") == 0) {
+            printf("app_data_sec_loader v%s (built: %s)\n", VERSION, VERSION_DATE);
+            closelog();
             return 0;
         }
         else {
