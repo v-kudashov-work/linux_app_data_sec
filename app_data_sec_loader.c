@@ -24,8 +24,8 @@
 // ============================================================================
 // НАСТРАИВАЕМЫЕ ПАРАМЕТРЫ
 // ============================================================================
-#define VERSION "0.7.2"
-#define VERSION_DATE "2026-11-30"
+#define VERSION "0.7.3"
+#define VERSION_DATE "2026-12-01"
 
 #define CONFIG_PATH "/etc/app_data_sec.conf"
 #define PID_FILE "/run/app_data_sec_loader.pid"
