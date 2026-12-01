@@ -21,7 +21,7 @@ Ru
 v0.7.3
 01.12.2026
 En
-+ The maximum number of programs per folder has been increased to 70. The maximum number of protected folders has been reduced to 1000. Memory consumption has increased to 200 MB at peak; consumption will be reduced in one of the next releases.
++ The maximum number of programs per folder has been increased to 70. The maximum number of protected folders has been reduced to 3000. Memory consumption has increased to 200 MB at peak; consumption will be reduced in one of the next releases.
 + Errors have been fixed when actively adding and removing programs and folders in the configuration.
 + The ability to view the app_data_sec_loader -v version has been added.
 + Support for the vboxsf file system has been added.
