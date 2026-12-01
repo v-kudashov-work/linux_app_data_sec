@@ -30,8 +30,8 @@
 #define CONFIG_PATH "/etc/app_data_sec.conf"
 #define PID_FILE "/run/app_data_sec_loader.pid"
 #define MAX_LINE_LEN 1024
-#define MAX_PATHS 3000
-#define MAX_ALLOWED 100
+#define MAX_PROTECTED_PATHS 3000
+#define MAX_ALLOWED_PROGRAMS 70
 #define MAX_PATH_LEN 256
 #define CHECK_INTERVAL 5
 #define RETRY_INTERVAL 15
@@ -124,9 +124,9 @@ struct protect_entry {
     char path[MAX_PATH_LEN];
     __u64 dev;                              // DEV: добавлено
     __u64 inode;
-    __u64 allowed_devs[MAX_ALLOWED];        // DEV: добавлено
-    __u64 allowed_inodes[MAX_ALLOWED];
-    char allowed_paths[MAX_ALLOWED][MAX_PATH_LEN];
+    __u64 allowed_devs[MAX_ALLOWED_PROGRAMS];        // DEV: добавлено
+    __u64 allowed_inodes[MAX_ALLOWED_PROGRAMS];
+    char allowed_paths[MAX_ALLOWED_PROGRAMS][MAX_PATH_LEN];
     int allowed_count;
     int is_active;
     time_t last_check;
@@ -137,9 +137,9 @@ struct protect_template {
     char pattern[MAX_PATH_LEN];
     char subpath[MAX_PATH_LEN];
     __u64 dev;                              // DEV: добавлено
-    __u64 allowed_devs[MAX_ALLOWED];        // DEV: добавлено
-    __u64 allowed_inodes[MAX_ALLOWED];
-    char allowed_paths[MAX_ALLOWED][MAX_PATH_LEN];
+    __u64 allowed_devs[MAX_ALLOWED_PROGRAMS];        // DEV: добавлено
+    __u64 allowed_inodes[MAX_ALLOWED_PROGRAMS];
+    char allowed_paths[MAX_ALLOWED_PROGRAMS][MAX_PATH_LEN];
     int allowed_count;
     int is_home;
 };
@@ -151,8 +151,8 @@ struct btrfs_off {
     __u32 valid;
 } __attribute__((packed));
 
-static struct protect_entry entries[MAX_PATHS];
-static struct protect_template templates[MAX_PATHS];
+static struct protect_entry entries[MAX_PROTECTED_PATHS];
+static struct protect_template templates[MAX_PROTECTED_PATHS];
 
 static int entry_count = 0;
 static int template_count = 0;
@@ -467,8 +467,8 @@ static int update_folder_programs_in_bpf(struct bpf_object *obj, const struct pr
     }
 
     int n = entry->allowed_count;
-    if (n > MAX_ALLOWED) {
-        n = MAX_ALLOWED;
+    if (n > MAX_ALLOWED_PROGRAMS) {
+        n = MAX_ALLOWED_PROGRAMS;
     }
 
     __u8 val = 1;
@@ -541,7 +541,7 @@ static int delete_folder_keys_from_bpf(struct bpf_object *obj, __u64 folder_dev,
 
     struct prog_key cur, next;
     int have_cur = 0;
-    long guard = (long)MAX_PATHS * MAX_ALLOWED; // не больше общего числа ключей карты
+    long guard = (long)MAX_PROTECTED_PATHS * MAX_ALLOWED_PROGRAMS; // не больше общего числа ключей карты
 
     while (guard-- > 0) {
         int r = have_cur
@@ -584,7 +584,7 @@ static int add_folder_to_entries(struct bpf_object *obj, struct protect_entry *n
         }
     }
 
-    if (entry_count >= MAX_PATHS) {
+    if (entry_count >= MAX_PROTECTED_PATHS) {
         SYSLOG_ERR("Max entries reached, cannot add: %s", new_entry->path);
         return -1;
     }
@@ -627,7 +627,7 @@ static int add_folder_to_entries(struct bpf_object *obj, struct protect_entry *n
 
         // Добавляем программы: значение карты пишется целиком из entries (один update)
         if (update_folder_programs_in_bpf(obj, &entries[entry_count - 1]) == 0) {
-            for (int j = 0; j < new_entry->allowed_count && j < MAX_ALLOWED; j++) {
+            for (int j = 0; j < new_entry->allowed_count && j < MAX_ALLOWED_PROGRAMS; j++) {
                 SYSLOG_INFO("  Added program %d: %s (dev: %lu, inode: %lu)",
                             j, new_entry->allowed_paths[j],
                             (unsigned long)new_entry->allowed_devs[j],
@@ -811,9 +811,9 @@ static int add_program_to_folder(struct bpf_object *obj, struct protect_entry *e
     }
 
     // Проверяем, не превышен ли лимит программ
-    if (entry->allowed_count >= MAX_ALLOWED) {
+    if (entry->allowed_count >= MAX_ALLOWED_PROGRAMS) {
         SYSLOG_ERR("Max programs reached for folder %s (%d/%d)",
-                   entry->path, entry->allowed_count, MAX_ALLOWED);
+                   entry->path, entry->allowed_count, MAX_ALLOWED_PROGRAMS);
         return -1;
     }
 
@@ -874,7 +874,7 @@ static int clear_all_entries(struct bpf_object *obj) {
             int fd = bpf_map__fd(map);
             if (fd >= 0) {
                 struct prog_key next;
-                long guard = (long)MAX_PATHS * MAX_ALLOWED;
+                long guard = (long)MAX_PROTECTED_PATHS * MAX_ALLOWED_PROGRAMS;
                 while (guard-- > 0 && bpf_map_get_next_key(fd, NULL, &next) == 0) {
                     bpf_map_delete_elem(fd, &next);
                 }
@@ -1031,13 +1031,13 @@ static int parse_config_to_temp(struct protect_entry **temp_entries, int *temp_c
 
     DEBUG_PRINT("parse_config_to_temp: start");
 
-    *temp_entries = calloc(MAX_PATHS, sizeof(struct protect_entry));
+    *temp_entries = calloc(MAX_PROTECTED_PATHS, sizeof(struct protect_entry));
     if (!*temp_entries) {
         SYSLOG_ERR("Failed to allocate memory for temp_entries");
         return -1;
     }
 
-    *temp_templates = calloc(MAX_PATHS, sizeof(struct protect_template));
+    *temp_templates = calloc(MAX_PROTECTED_PATHS, sizeof(struct protect_template));
     if (!*temp_templates) {
         SYSLOG_ERR("Failed to allocate memory for temp_templates");
         free(*temp_entries);
@@ -1139,9 +1139,9 @@ static int parse_config_to_temp(struct protect_entry **temp_entries, int *temp_c
                 continue;
             }
 
-            __u64 allowed_devs[MAX_ALLOWED];       // DEV: массив dev программ
-            __u64 allowed_inodes[MAX_ALLOWED];
-            char allowed_paths[MAX_ALLOWED][MAX_PATH_LEN];
+            __u64 allowed_devs[MAX_ALLOWED_PROGRAMS];       // DEV: массив dev программ
+            __u64 allowed_inodes[MAX_ALLOWED_PROGRAMS];
+            char allowed_paths[MAX_ALLOWED_PROGRAMS][MAX_PATH_LEN];
             int allowed_count = 0;
             memset(allowed_devs, 0, sizeof(allowed_devs));
             memset(allowed_inodes, 0, sizeof(allowed_inodes));
@@ -1159,7 +1159,7 @@ static int parse_config_to_temp(struct protect_entry **temp_entries, int *temp_c
                     break;
                 }
 
-                if (prog_path[0] != '\0' && allowed_count < MAX_ALLOWED) {
+                if (prog_path[0] != '\0' && allowed_count < MAX_ALLOWED_PROGRAMS) {
                     safe_strcpy(allowed_paths[allowed_count], prog_path, MAX_PATH_LEN);
 
                     // DEV: получаем пару dev+inode для программы
@@ -1188,7 +1188,7 @@ static int parse_config_to_temp(struct protect_entry **temp_entries, int *temp_c
                 safe_strcpy(tmpl->subpath, subpath, sizeof(tmpl->subpath));
             }
 
-            for (int i = 0; i < allowed_count && i < MAX_ALLOWED; i++) {
+            for (int i = 0; i < allowed_count && i < MAX_ALLOWED_PROGRAMS; i++) {
                 tmpl->allowed_devs[i] = allowed_devs[i];      // DEV
                 tmpl->allowed_inodes[i] = allowed_inodes[i];
                 safe_strcpy(tmpl->allowed_paths[i], allowed_paths[i], MAX_PATH_LEN);
@@ -1204,7 +1204,7 @@ static int parse_config_to_temp(struct protect_entry **temp_entries, int *temp_c
 
             new_template_count++;
 
-            char *found_paths[MAX_PATHS] = {NULL};
+            char *found_paths[MAX_PROTECTED_PATHS] = {NULL};
             int found_count = 0;
 
             if (!isHome) {
@@ -1214,11 +1214,11 @@ static int parse_config_to_temp(struct protect_entry **temp_entries, int *temp_c
                     found_count = 1;
                 }
             } else {
-                found_count = scan_home_for_template(tmpl->subpath, found_paths, MAX_PATHS);
+                found_count = scan_home_for_template(tmpl->subpath, found_paths, MAX_PROTECTED_PATHS);
             }
 
             int fi;
-            for (fi = 0; fi < found_count && new_entry_count < MAX_PATHS; fi++) {
+            for (fi = 0; fi < found_count && new_entry_count < MAX_PROTECTED_PATHS; fi++) {
                 struct protect_entry *entry = &(*temp_entries)[new_entry_count];
                 safe_strcpy(entry->path, found_paths[fi], sizeof(entry->path));
 
@@ -1237,7 +1237,7 @@ static int parse_config_to_temp(struct protect_entry **temp_entries, int *temp_c
                 entry->last_check = time(NULL);
                 entry->is_home = isHome;
 
-                for (int j = 0; j < tmpl->allowed_count && j < MAX_ALLOWED; j++) {
+                for (int j = 0; j < tmpl->allowed_count && j < MAX_ALLOWED_PROGRAMS; j++) {
                     entry->allowed_devs[j] = tmpl->allowed_devs[j];   // DEV
                     entry->allowed_inodes[j] = tmpl->allowed_inodes[j];
                     safe_strcpy(entry->allowed_paths[j], tmpl->allowed_paths[j], MAX_PATH_LEN);
@@ -1254,7 +1254,7 @@ static int parse_config_to_temp(struct protect_entry **temp_entries, int *temp_c
                 new_entry_count++;
                 free(found_paths[fi]);
             }
-            /* ФИКС(1): освобождаем пути, не вошедшие из-за лимита MAX_PATHS */
+            /* ФИКС(1): освобождаем пути, не вошедшие из-за лимита MAX_PROTECTED_PATHS */
             for (; fi < found_count; fi++) {
                 free(found_paths[fi]);
             }
@@ -1293,7 +1293,7 @@ static int scan_templates_and_load(struct bpf_object *obj) {
     SYSLOG_INFO_D("Templates count: %d", template_count);
 
     for (int t = 0; t < template_count; t++) {
-        char *found_paths[MAX_PATHS] = {NULL};
+        char *found_paths[MAX_PROTECTED_PATHS] = {NULL};
         int found_count = 0;
 
         if (!templates[t].is_home) {
@@ -1305,7 +1305,7 @@ static int scan_templates_and_load(struct bpf_object *obj) {
             }
         } else {
             SYSLOG_INFO_D("Scanning home template: ~%s", templates[t].subpath);
-            found_count = scan_home_for_template(templates[t].subpath, found_paths, MAX_PATHS);
+            found_count = scan_home_for_template(templates[t].subpath, found_paths, MAX_PROTECTED_PATHS);
         }
 
         SYSLOG_INFO_D("Found %d folders for template", found_count);
@@ -1327,7 +1327,7 @@ static int scan_templates_and_load(struct bpf_object *obj) {
                 continue;
             }
 
-            if (entry_count < MAX_PATHS) {
+            if (entry_count < MAX_PROTECTED_PATHS) {
                 struct protect_entry entry;
                 memset(&entry, 0, sizeof(struct protect_entry));
                 safe_strcpy(entry.path, found_paths[i], sizeof(entry.path));
@@ -1347,7 +1347,7 @@ static int scan_templates_and_load(struct bpf_object *obj) {
                 entry.allowed_count = 0;
                 entry.is_home = templates[t].is_home;
 
-                for (int j = 0; j < templates[t].allowed_count && j < MAX_ALLOWED; j++) {
+                for (int j = 0; j < templates[t].allowed_count && j < MAX_ALLOWED_PROGRAMS; j++) {
                     entry.allowed_devs[j] = templates[t].allowed_devs[j];   // DEV
                     entry.allowed_inodes[j] = templates[t].allowed_inodes[j];
                     safe_strcpy(entry.allowed_paths[j], templates[t].allowed_paths[j], MAX_PATH_LEN);
@@ -2075,8 +2075,8 @@ int main(int argc, char **argv) {
 
     DEBUG_PRINT("sizeof(protect_entry) = %zu bytes", sizeof(struct protect_entry));
     DEBUG_PRINT("sizeof(protect_template) = %zu bytes", sizeof(struct protect_template));
-    DEBUG_PRINT("entries array (%d): %zu KB\n", MAX_PATHS, (sizeof(entries) / 1024));
-    DEBUG_PRINT("templates array (%d): %zu KB\n", MAX_PATHS, (sizeof(templates) / 1024));
+    DEBUG_PRINT("entries array (%d): %zu KB\n", MAX_PROTECTED_PATHS, (sizeof(entries) / 1024));
+    DEBUG_PRINT("templates array (%d): %zu KB\n", MAX_PROTECTED_PATHS, (sizeof(templates) / 1024));
     DEBUG_PRINT("Total: %zu KB (%.2f MB)\n",
                 (sizeof(entries) + sizeof(templates)) / 1024,
                 (double)(sizeof(entries) + sizeof(templates)) / (1024 * 1024));
