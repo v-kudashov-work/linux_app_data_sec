@@ -33,12 +33,11 @@
 #define MAX_PROTECTED_PATHS 3000
 #define MAX_ALLOWED_PROGRAMS 70
 #define MAX_PATH_LEN 256
-#define CHECK_INTERVAL 5
 #define RETRY_INTERVAL 15
 #define AUTOCONFIG_DIR "/etc/app_data_sec.autoconfig"
 #define AUTOCONFIG_TIMESTAMP "/etc/app_data_sec.autoconfig.timestamp"
 #define CONFIG_CHECK_INTERVAL 2
-#define MOUNT_CHECK_INTERVAL 0
+#define MOUNT_CHECK_INTERVAL 15
 #define HOME_SCAN_INTERVAL 0
 #define MAX_SCAN_MOUNT_PATHS 500 // Максимальное количество путей для scan_mount
 #define HOME_PATH "/home/" // Путь к домашним директориям
@@ -126,7 +125,6 @@ struct protect_entry {
     __u64 inode;
     __u64 allowed_devs[MAX_ALLOWED_PROGRAMS];        // DEV: добавлено
     __u64 allowed_inodes[MAX_ALLOWED_PROGRAMS];
-    char allowed_paths[MAX_ALLOWED_PROGRAMS][MAX_PATH_LEN];
     int allowed_count;
     int is_active;
     time_t last_check;
@@ -139,7 +137,6 @@ struct protect_template {
     __u64 dev;                              // DEV: добавлено
     __u64 allowed_devs[MAX_ALLOWED_PROGRAMS];        // DEV: добавлено
     __u64 allowed_inodes[MAX_ALLOWED_PROGRAMS];
-    char allowed_paths[MAX_ALLOWED_PROGRAMS][MAX_PATH_LEN];
     int allowed_count;
     int is_home;
 };
@@ -184,7 +181,6 @@ static pthread_mutex_t scan_mutex = PTHREAD_MUTEX_INITIALIZER;
 static int add_folder_to_entries(struct bpf_object *obj, struct protect_entry *new_entry);
 static int remove_folder_from_entries(struct bpf_object *obj, int entry_idx);
 static int remove_program_from_entry(struct bpf_object *obj, int entry_idx, int prog_idx);
-static int disable_program_from_ebpf(struct bpf_object *obj, int entry_idx, int prog_idx);
 static int clear_all_entries(struct bpf_object *obj);
 static int sync_config_to_entries(struct bpf_object *obj,
                                   struct protect_entry *temp_entries, int temp_count,
@@ -447,9 +443,8 @@ static int scan_home_for_template(const char *subpath, char **found_paths, int m
 // ============================================================================
 
 // Вставляет (upsert) ключ (папка, программа) для каждой программы из entries.
-// Удаление ключей выполняют: remove_program_from_entry /
-// disable_program_from_ebpf (точечный delete), remove_folder_from_entries
-// и clear_all_entries (обход get_next_key).
+// Удаление ключей выполняют: remove_program_from_entry (точечный delete),
+// remove_folder_from_entries и clear_all_entries (обход get_next_key).
 static int update_folder_programs_in_bpf(struct bpf_object *obj, const struct protect_entry *entry)
 {
     if (!obj || !entry) {
@@ -628,9 +623,8 @@ static int add_folder_to_entries(struct bpf_object *obj, struct protect_entry *n
         // Добавляем программы: значение карты пишется целиком из entries (один update)
         if (update_folder_programs_in_bpf(obj, &entries[entry_count - 1]) == 0) {
             for (int j = 0; j < new_entry->allowed_count && j < MAX_ALLOWED_PROGRAMS; j++) {
-                SYSLOG_INFO("  Added program %d: %s (dev: %lu, inode: %lu)",
-                            j, new_entry->allowed_paths[j],
-                            (unsigned long)new_entry->allowed_devs[j],
+                SYSLOG_INFO("  Added program %d (dev: %lu, inode: %lu)",
+                            j, (unsigned long)new_entry->allowed_devs[j],
                             (unsigned long)new_entry->allowed_inodes[j]);
             }
         }
@@ -663,12 +657,8 @@ static int remove_program_from_entry(struct bpf_object *obj, int entry_idx, int 
     SYSLOG_INFO_D("  Folder: %s (dev: %lu, inode: %lu)", path,
                   (unsigned long)entries[entry_idx].dev,
                   (unsigned long)entries[entry_idx].inode);
-    SYSLOG_INFO_D("  Program: %s (dev: %lu, inode: %lu)",
-                  entries[entry_idx].allowed_paths[prog_idx], (unsigned long)program_dev, (unsigned long)program_inode);
-
-    // Путь программы сохраняем до сдвига (после сдвига слот занят соседней программой)
-    char prog_path[MAX_PATH_LEN];
-    safe_strcpy(prog_path, entries[entry_idx].allowed_paths[prog_idx], MAX_PATH_LEN);
+    SYSLOG_INFO_D("  Program: (dev: %lu, inode: %lu)",
+                  (unsigned long)program_dev, (unsigned long)program_inode);
 
     // Точечно снимаем ключ (папка, программа) из карты
     if (obj) {
@@ -680,7 +670,6 @@ static int remove_program_from_entry(struct bpf_object *obj, int entry_idx, int 
     for (int i = prog_idx; i < entries[entry_idx].allowed_count - 1; i++) {
         entries[entry_idx].allowed_devs[i] = entries[entry_idx].allowed_devs[i + 1];
         entries[entry_idx].allowed_inodes[i] = entries[entry_idx].allowed_inodes[i + 1];
-        strcpy(entries[entry_idx].allowed_paths[i], entries[entry_idx].allowed_paths[i + 1]);
     }
     entries[entry_idx].allowed_count--;
 
@@ -689,52 +678,10 @@ static int remove_program_from_entry(struct bpf_object *obj, int entry_idx, int 
         update_folder_programs_in_bpf(obj, &entries[entry_idx]);
     }
 
-    SYSLOG_INFO("Removed program from %s: %s (dev: %lu, inode: %lu)",
-                path, prog_path, (unsigned long)program_dev, (unsigned long)program_inode);
+    SYSLOG_INFO("Removed program from %s (dev: %lu, inode: %lu)",
+                path, (unsigned long)program_dev, (unsigned long)program_inode);
 
     SYSLOG_INFO_D("=== REMOVE PROGRAM COMPLETE ===");
-    return 0;
-}
-
-static int disable_program_from_ebpf(struct bpf_object *obj, int entry_idx, int prog_idx) {
-    if (entry_idx < 0 || entry_idx >= entry_count) {
-        SYSLOG_ERR("Invalid entry index: %d", entry_idx);
-        return -1;
-    }
-
-    if (prog_idx < 0 || prog_idx >= entries[entry_idx].allowed_count) {
-        SYSLOG_ERR("Invalid program index: %d", prog_idx);
-        return -1;
-    }
-
-    __u64 program_inode = entries[entry_idx].allowed_inodes[prog_idx];
-    __u64 program_dev = entries[entry_idx].allowed_devs[prog_idx];
-    char *path = entries[entry_idx].path;
-
-    SYSLOG_INFO_D("=== DISABLE PROGRAM ===");
-    SYSLOG_INFO_D("  Folder: %s (dev: %lu, inode: %lu)", path,
-                  (unsigned long)entries[entry_idx].dev,
-                  (unsigned long)entries[entry_idx].inode);
-    SYSLOG_INFO_D("  Program: %s (dev: %lu, inode: %lu)",
-                  entries[entry_idx].allowed_paths[prog_idx], (unsigned long)program_dev, (unsigned long)program_inode);
-
-    // Точечно снимаем ключ (папка, программа) из карты, затем сбрасываем слот
-    if (obj) {
-        delete_program_key_from_bpf(obj, entries[entry_idx].dev,
-                                    entries[entry_idx].inode,
-                                    program_dev, program_inode);
-    }
-    entries[entry_idx].allowed_inodes[prog_idx] = 0;
-    entries[entry_idx].allowed_devs[prog_idx] = 0;   // DEV: сбрасываем и dev
-
-    if (obj) {
-        update_folder_programs_in_bpf(obj, &entries[entry_idx]);
-    }
-
-    SYSLOG_INFO("Disable program from %s: %s (dev: %lu, inode: %lu)",
-                path, entries[entry_idx].allowed_paths[prog_idx], (unsigned long)program_dev, (unsigned long)program_inode);
-
-    SYSLOG_INFO_D("=== DISABLE PROGRAM COMPLETE ===");
     return 0;
 }
 
@@ -799,14 +746,9 @@ static int remove_folder_from_entries(struct bpf_object *obj, int entry_idx) {
 // ============================================================================
 
 static int add_program_to_folder(struct bpf_object *obj, struct protect_entry *entry,
-                                 __u64 program_dev, __u64 program_inode, const char *program_path) {
-    if (!entry || program_inode == 0 || !program_path) {
+                                 __u64 program_dev, __u64 program_inode) {
+    if (!entry || program_inode == 0) {
         SYSLOG_ERR("Invalid parameters for add_program_to_folder");
-        return -1;
-    }
-
-    if (!program_path || program_path[0] == '\0') {
-        SYSLOG_ERR("Empty program path");
         return -1;
     }
 
@@ -820,21 +762,20 @@ static int add_program_to_folder(struct bpf_object *obj, struct protect_entry *e
     //Проверяем, не существует ли уже такая программа, DEV: сравниваем пару dev+inode
     for (int i = 0; i < entry->allowed_count; i++) {
         if (entry->allowed_devs[i] == program_dev && entry->allowed_inodes[i] == program_inode) {
-            SYSLOG_WARN_D("Program already exists in %s: %s (dev: %lu, inode: %lu)",
-                          entry->path, program_path, (unsigned long)program_dev, (unsigned long)program_inode);
+            SYSLOG_WARN_D("Program already exists in %s (dev: %lu, inode: %lu)",
+                          entry->path, (unsigned long)program_dev, (unsigned long)program_inode);
             return 0;
         }
     }
 
     int new_idx = entry->allowed_count;
 
-    SYSLOG_INFO_D("Adding program to folder %s: %s (dev: %lu, inode: %lu)",
-                  entry->path, program_path, (unsigned long)entry->dev, (unsigned long)entry->inode);
+    SYSLOG_INFO_D("Adding program to folder %s (dev: %lu, inode: %lu)",
+                  entry->path, (unsigned long)entry->dev, (unsigned long)entry->inode);
 
     // 1. Добавляем в entries
     entry->allowed_devs[new_idx] = program_dev;
     entry->allowed_inodes[new_idx] = program_inode;
-    safe_strcpy(entry->allowed_paths[new_idx], program_path, MAX_PATH_LEN);
     entry->allowed_count++;
 
     // 2. Перезаписываем значение карты программ целиком из entries (один update)
@@ -843,12 +784,11 @@ static int add_program_to_folder(struct bpf_object *obj, struct protect_entry *e
         entry->allowed_count--;
         entry->allowed_devs[new_idx] = 0;
         entry->allowed_inodes[new_idx] = 0;
-        memset(entry->allowed_paths[new_idx], 0, MAX_PATH_LEN);
         return -1;
     }
 
-    SYSLOG_INFO("Added program to %s: %s (dev: %lu, inode: %lu)",
-                entry->path, program_path, (unsigned long)program_dev, (unsigned long)program_inode);
+    SYSLOG_INFO("Added program to %s (dev: %lu, inode: %lu)",
+                entry->path, (unsigned long)program_dev, (unsigned long)program_inode);
     return 0;
 }
 
@@ -965,8 +905,9 @@ static int sync_config_to_entries(struct bpf_object *obj,
                         // Слоты НЕ обнуляем: remove_program_from_entry снимет ключ из карты
                         // по РЕАЛЬНЫМ старым dev/inode. Если программа есть в конфиге,
                         // второй проход добавит её заново с новыми dev/inode.
-                        SYSLOG_INFO_D("Removing program from %s: %s",
-                                      entries[j].path, entries[j].allowed_paths[k]);
+                        SYSLOG_INFO_D("Removing program from %s (dev: %lu, inode: %lu)",
+                                      entries[j].path, (unsigned long)entries[j].allowed_devs[k],
+                                      (unsigned long)entries[j].allowed_inodes[k]);
                         remove_program_from_entry(obj, j, k);
                     }
                 }
@@ -1000,8 +941,7 @@ static int sync_config_to_entries(struct bpf_object *obj,
                         // DEV: передаём dev программы
                         add_program_to_folder(obj, &entries[j],
                                               temp_entries[i].allowed_devs[k],
-                                              temp_entries[i].allowed_inodes[k],
-                                              temp_entries[i].allowed_paths[k]);
+                                              temp_entries[i].allowed_inodes[k]);
                     }
                 }
                 break;
@@ -1141,11 +1081,9 @@ static int parse_config_to_temp(struct protect_entry **temp_entries, int *temp_c
 
             __u64 allowed_devs[MAX_ALLOWED_PROGRAMS];       // DEV: массив dev программ
             __u64 allowed_inodes[MAX_ALLOWED_PROGRAMS];
-            char allowed_paths[MAX_ALLOWED_PROGRAMS][MAX_PATH_LEN];
             int allowed_count = 0;
             memset(allowed_devs, 0, sizeof(allowed_devs));
             memset(allowed_inodes, 0, sizeof(allowed_inodes));
-            memset(allowed_paths, 0, sizeof(allowed_paths));
 
             char raw_path[MAX_PATH_LEN];
             if (parse_quoted_string((const char **)&ptr, raw_path, MAX_PATH_LEN) != 0) {
@@ -1160,8 +1098,6 @@ static int parse_config_to_temp(struct protect_entry **temp_entries, int *temp_c
                 }
 
                 if (prog_path[0] != '\0' && allowed_count < MAX_ALLOWED_PROGRAMS) {
-                    safe_strcpy(allowed_paths[allowed_count], prog_path, MAX_PATH_LEN);
-
                     // DEV: получаем пару dev+inode для программы
                     struct inode_key ik;
                     if (get_inode_key_from_path(prog_path, &ik) == 0) {
@@ -1191,7 +1127,6 @@ static int parse_config_to_temp(struct protect_entry **temp_entries, int *temp_c
             for (int i = 0; i < allowed_count && i < MAX_ALLOWED_PROGRAMS; i++) {
                 tmpl->allowed_devs[i] = allowed_devs[i];      // DEV
                 tmpl->allowed_inodes[i] = allowed_inodes[i];
-                safe_strcpy(tmpl->allowed_paths[i], allowed_paths[i], MAX_PATH_LEN);
             }
             tmpl->allowed_count = allowed_count;
             tmpl->is_home = isHome;
@@ -1240,7 +1175,6 @@ static int parse_config_to_temp(struct protect_entry **temp_entries, int *temp_c
                 for (int j = 0; j < tmpl->allowed_count && j < MAX_ALLOWED_PROGRAMS; j++) {
                     entry->allowed_devs[j] = tmpl->allowed_devs[j];   // DEV
                     entry->allowed_inodes[j] = tmpl->allowed_inodes[j];
-                    safe_strcpy(entry->allowed_paths[j], tmpl->allowed_paths[j], MAX_PATH_LEN);
                     entry->allowed_count++;
                 }
 
@@ -1350,7 +1284,6 @@ static int scan_templates_and_load(struct bpf_object *obj) {
                 for (int j = 0; j < templates[t].allowed_count && j < MAX_ALLOWED_PROGRAMS; j++) {
                     entry.allowed_devs[j] = templates[t].allowed_devs[j];   // DEV
                     entry.allowed_inodes[j] = templates[t].allowed_inodes[j];
-                    safe_strcpy(entry.allowed_paths[j], templates[t].allowed_paths[j], MAX_PATH_LEN);
                     entry.allowed_count++;
                 }
 
@@ -1390,121 +1323,9 @@ static int config_changed(void) {
     return 0;
 }
 
-// ============================================================================
-// СКАНИРОВАНИЕ ВСЕХ ПРОГРАММ (DEV)
-// ============================================================================
-
 static int scan_all_entries(struct bpf_object *obj) {
-    if (!obj) return -1;
-
-    SYSLOG_INFO_D("=== SCANNING ALL ENTRIES ===");
-    SYSLOG_INFO_D("Total entries: %d", entry_count);
-
-    int total_removed = 0;
-    int total_added = 0;
-
-    for (int i = 0; i < entry_count; i++) {
-        if (entries[i].inode == 0) continue;
-
-        SYSLOG_INFO_D("Checking folder: %s (dev: %lu, inode: %lu, programs: %d)",
-                      entries[i].path,
-                      (unsigned long)entries[i].dev,
-                      (unsigned long)entries[i].inode,
-                      entries[i].allowed_count);
-
-        for (int j = entries[i].allowed_count - 1; j >= 0; j--) {
-            const char *program_path = entries[i].allowed_paths[j];
-
-            // DEV: получаем пару dev+inode программы
-            struct inode_key ik;
-            int exists = (get_inode_key_from_path(program_path, &ik) == 0);
-
-            if (!exists && entries[i].allowed_inodes[j] != 0) {
-                // Программа удалена
-                SYSLOG_INFO_D("  Program disabling (not found): %s", program_path);
-                disable_program_from_ebpf(obj, i, j);
-                total_removed++;
-            } else if (exists &&
-                       (entries[i].allowed_devs[j] != ik.dev ||
-                        entries[i].allowed_inodes[j] != ik.inode)) {
-                // Программа пересоздана: снимаем старый ключ (папка, старая программа),
-                // иначе он останется в карте и будет продолжать разрешать старый inode
-                if (obj) {
-                    delete_program_key_from_bpf(obj, entries[i].dev, entries[i].inode,
-                                                entries[i].allowed_devs[j],
-                                                entries[i].allowed_inodes[j]);
-                }
-                SYSLOG_INFO_D("  Program recreated: %s (old dev: %lu inode: %lu, new dev: %lu inode: %lu)",
-                              program_path,
-                              (unsigned long)entries[i].allowed_devs[j],
-                              (unsigned long)entries[i].allowed_inodes[j],
-                              (unsigned long)ik.dev,
-                              (unsigned long)ik.inode);
-                entries[i].allowed_devs[j] = ik.dev;
-                entries[i].allowed_inodes[j] = ik.inode;
-
-                if (obj && update_folder_programs_in_bpf(obj, &entries[i]) == 0) {
-                    SYSLOG_INFO("Updated program: %s (new dev: %lu, inode: %lu)",
-                                program_path, (unsigned long)ik.dev, (unsigned long)ik.inode);
-                    total_added++;
-                }
-            }
-        }
-    }
-
-    SYSLOG_INFO_D("=== SCAN COMPLETE ===");
-    if (total_removed > 0 || total_added > 0) {
-        SYSLOG_INFO("Scan complete: %d programs removed, %d programs updated",
-                    total_removed, total_added);
-    }
-    return total_removed + total_added;
-}
-
-// ============================================================================
-// СКАНИРОВАНИЕ ПОЯВИВШИХСЯ ПРОГРАММ (DEV)
-// ============================================================================
-
-static int scan_missing_programs(struct bpf_object *obj) {
-    if (!obj) return -1;
-
-    SYSLOG_INFO_D("=== SCANNING MISSING PROGRAMS ===");
-
-    int found_new = 0;
-
-    for (int i = 0; i < entry_count; i++) {
-        if (entries[i].inode == 0) continue;
-        if (entries[i].allowed_count == 0) continue;
-
-        SYSLOG_INFO_D("Checking folder: %s", entries[i].path);
-
-        for (int j = 0; j < entries[i].allowed_count; j++) {
-            // DEV: считаем программу отсутствующей, если inode == 0
-            if (entries[i].allowed_inodes[j] == 0) {
-                const char *program_path = entries[i].allowed_paths[j];
-
-                struct inode_key ik;
-                if (get_inode_key_from_path(program_path, &ik) == 0) {
-                    // Программа появилась!
-                    SYSLOG_INFO_D("  Program appeared: %s (dev: %lu, inode: %lu)",
-                                  program_path, (unsigned long)ik.dev, (unsigned long)ik.inode);
-
-                    entries[i].allowed_devs[j] = ik.dev;
-                    entries[i].allowed_inodes[j] = ik.inode;
-
-                    if (obj && update_folder_programs_in_bpf(obj, &entries[i]) == 0) {
-                        SYSLOG_INFO("Program appeared: %s (dev: %lu, inode: %lu)",
-                                    program_path, (unsigned long)ik.dev, (unsigned long)ik.inode);
-                        found_new++;
-                    }
-
-                }
-            }
-        }
-    }
-
-    SYSLOG_INFO_D("Found %d new programs", found_new);
-    SYSLOG_INFO_D("=== SCAN MISSING PROGRAMS COMPLETE ===");
-    return found_new;
+    //TODO добавить сканирование всех программ из конфига
+    // Нужно читать конфиг и в структуры папок добавлять программы, которые появились и удалять которые удалены. Можно сами entries не добавлять и не удалять, так как это не изменение конфига, а только к существующим применять.
 }
 
 // ============================================================================
@@ -2236,7 +2057,7 @@ int main(int argc, char **argv) {
                 entry_count, template_count);
     SYSLOG_INFO("Log level: %d (0=off, 1=blocked only, 2=everything)", requested_log_level);
     SYSLOG_INFO("Auto-reload enabled: config check every %d seconds, new folders every %d seconds",
-                CHECK_INTERVAL, RETRY_INTERVAL);
+                CONFIG_CHECK_INTERVAL, RETRY_INTERVAL);
     SYSLOG_INFO("Config file: %s", CONFIG_PATH);
 
     time_t last_folder_check = time(NULL);
