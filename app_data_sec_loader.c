@@ -156,6 +156,10 @@ static int template_count = 0;
 static int config_enabled = 0;
 static time_t config_mtime = 0;
 
+// Тихий режим повторного парсинга (периодические сканы): без INFO-простыни
+// в syslog. Новые программы логируются с путём, уже известные — молча.
+static int parse_quiet = 0;
+
 // ============================================================================
 // СТРУКТУРЫ ДЛЯ SCAN_MOUNT
 // ============================================================================
@@ -1085,6 +1089,12 @@ static int parse_config_to_temp(struct protect_entry **temp_entries, int *temp_c
             memset(allowed_devs, 0, sizeof(allowed_devs));
             memset(allowed_inodes, 0, sizeof(allowed_inodes));
 
+            // Пути программ на время обработки строки конфига: в тихом режиме
+            // нужен, чтобы залогировать новую программу с путём, когда станет
+            // известна папка (dev, inode)
+            char prog_paths_tmp[MAX_ALLOWED_PROGRAMS][MAX_PATH_LEN];
+            memset(prog_paths_tmp, 0, sizeof(prog_paths_tmp));
+
             char raw_path[MAX_PATH_LEN];
             if (parse_quoted_string((const char **)&ptr, raw_path, MAX_PATH_LEN) != 0) {
                 SYSLOG_WARN("Config line %d: invalid path", line_num);
@@ -1103,13 +1113,18 @@ static int parse_config_to_temp(struct protect_entry **temp_entries, int *temp_c
                     if (get_inode_key_from_path(prog_path, &ik) == 0) {
                         allowed_devs[allowed_count] = ik.dev;
                         allowed_inodes[allowed_count] = ik.inode;
-                        SYSLOG_INFO("  Allowed program: %s (dev: %lu, inode: %lu)",
-                                    prog_path, (unsigned long)ik.dev, (unsigned long)ik.inode);
+                        if (!parse_quiet) {
+                            SYSLOG_INFO("  Allowed program: %s (dev: %lu, inode: %lu)",
+                                        prog_path, (unsigned long)ik.dev, (unsigned long)ik.inode);
+                        }
                     } else {
                         allowed_devs[allowed_count] = 0;
                         allowed_inodes[allowed_count] = 0;
-                        SYSLOG_WARN("  Allowed program NOT FOUND (will retry): %s", prog_path);
+                        if (!parse_quiet) {
+                            SYSLOG_WARN("  Allowed program NOT FOUND (will retry): %s", prog_path);
+                        }
                     }
+                    safe_strcpy(prog_paths_tmp[allowed_count], prog_path, MAX_PATH_LEN);
                     allowed_count++;
                 }
             }
@@ -1132,9 +1147,13 @@ static int parse_config_to_temp(struct protect_entry **temp_entries, int *temp_c
             tmpl->is_home = isHome;
 
             if (isHome) {
-                SYSLOG_INFO("Config: home template ~%s (will scan all users)", tmpl->subpath);
+                if (!parse_quiet) {
+                    SYSLOG_INFO("Config: home template ~%s (will scan all users)", tmpl->subpath);
+                }
             } else {
-                SYSLOG_INFO("Config: path template %s (will scan this path)", tmpl->pattern);
+                if (!parse_quiet) {
+                    SYSLOG_INFO("Config: path template %s (will scan this path)", tmpl->pattern);
+                }
             }
 
             new_template_count++;
@@ -1179,10 +1198,45 @@ static int parse_config_to_temp(struct protect_entry **temp_entries, int *temp_c
                 }
 
                 if (entry->inode != 0) {
-                    SYSLOG_INFO("Config: protect %s (dev: %lu, inode: %lu)",
-                                entry->path, (unsigned long)entry->dev, (unsigned long)entry->inode);
+                    if (!parse_quiet) {
+                        SYSLOG_INFO("Config: protect %s (dev: %lu, inode: %lu)",
+                                    entry->path, (unsigned long)entry->dev, (unsigned long)entry->inode);
+                    } else {
+                        // Тихий режим: ищем эту папку среди существующих entries
+                        // по (dev, inode). Папки нет в entries — молчим: её
+                        // добавит sync при изменении конфига со своим логом.
+                        int ei = -1;
+                        for (int q = 0; q < entry_count; q++) {
+                            if (entries[q].dev == entry->dev &&
+                                entries[q].inode == entry->inode) {
+                                ei = q;
+                                break;
+                            }
+                        }
+                        if (ei >= 0) {
+                            for (int j = 0; j < allowed_count && j < MAX_ALLOWED_PROGRAMS; j++) {
+                                if (allowed_inodes[j] == 0) continue;   // NOT FOUND — молча
+                                int prog_exists = 0;
+                                for (int r = 0; r < entries[ei].allowed_count; r++) {
+                                    if (entries[ei].allowed_devs[r] == allowed_devs[j] &&
+                                        entries[ei].allowed_inodes[r] == allowed_inodes[j]) {
+                                        prog_exists = 1;
+                                        break;
+                                    }
+                                }
+                                if (!prog_exists) {
+                                    SYSLOG_INFO("New program added to %s: %s (dev: %lu, inode: %lu)",
+                                                entries[ei].path, prog_paths_tmp[j],
+                                                (unsigned long)allowed_devs[j],
+                                                (unsigned long)allowed_inodes[j]);
+                                }
+                            }
+                        }
+                    }
                 } else {
-                    SYSLOG_WARN("Config: protect %s (NOT FOUND YET, will retry)", entry->path);
+                    if (!parse_quiet) {
+                        SYSLOG_WARN("Config: protect %s (NOT FOUND YET, will retry)", entry->path);
+                    }
                 }
 
                 new_entry_count++;
@@ -1203,7 +1257,9 @@ static int parse_config_to_temp(struct protect_entry **temp_entries, int *temp_c
 
     config_mtime = new_config_mtime;
 
-    SYSLOG_INFO("Config parsed to temp: %d entries, %d templates", new_entry_count, new_template_count);
+    if (!parse_quiet) {
+        SYSLOG_INFO("Config parsed to temp: %d entries, %d templates", new_entry_count, new_template_count);
+    }
     return 0;
 }
 
@@ -1338,9 +1394,11 @@ static int scan_all_app_in_entries(struct bpf_object *obj) {
     // Повторный парсинг не должен сдвигать config_mtime, иначе
     // config_changed() пропустит реальное изменение конфига
     time_t saved_mtime = config_mtime;
+    parse_quiet = 1;
     int rc = parse_config_to_temp(&temp_entries, &temp_count,
                                   &temp_templates, &temp_template_count,
                                   &temp_config_enabled);
+    parse_quiet = 0;
     config_mtime = saved_mtime;
     if (rc != 0) {
         free(temp_entries);
@@ -1406,7 +1464,7 @@ static int scan_all_app_in_entries(struct bpf_object *obj) {
                 if (add_program_to_folder(obj, &entries[i],
                                           temp_entries[ti].allowed_devs[k],
                                           temp_entries[ti].allowed_inodes[k]) == 0) {
-                    SYSLOG_INFO("Scan: program appeared in %s (dev: %lu, inode: %lu)",
+                    SYSLOG_INFO_D("Scan: program appeared in %s (dev: %lu, inode: %lu)",
                                 entries[i].path,
                                 (unsigned long)temp_entries[ti].allowed_devs[k],
                                 (unsigned long)temp_entries[ti].allowed_inodes[k]);
