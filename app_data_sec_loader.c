@@ -1421,7 +1421,6 @@ static int scan_all_app_in_entries(struct bpf_object *obj) {
     return changed;
 }
 
-
 // ============================================================================
 // ПОЛНОЕ СКАНИРОВАНИЕ (DEV)
 // ============================================================================
@@ -1499,11 +1498,6 @@ static void perform_full_scan(struct bpf_object *obj) {
 
     // Проверяем программы в существующих папках
     if (scan_all_app_in_entries(obj) > 0) {
-        changed = 1;
-    }
-
-    // Проверяем пропавшие программы
-    if (scan_missing_programs(obj) > 0) {
         changed = 1;
     }
 
