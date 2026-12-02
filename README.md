@@ -51,7 +51,7 @@
 
 ## System Requirements
 
-- **Linux Kernel**: version 5.19+ with BPF LSM and BTF (CO-RE) support, 200 MB of free RAM
+- **Linux Kernel**: version 5.19+ with BPF LSM and BTF (CO-RE) support, 40-80 MB of free RAM
 - **Architecture**: x86_64
 - **Distributions**: ALT Linux, Ubuntu, Debian, Linux Mint. May work but not tested: RHEL/CentOS. Does not work: Fedora.
 - - **File system**: Ext4, Btrfs or vboxsf
@@ -299,8 +299,8 @@ sudo ./uninstall_app_data_sec.sh
 
 For the eBPF module
 ```text
-    #define MAX_PROTECTED_PATHS 3000   - maximum number of protected folders
-    #define MAX_ALLOWED_PROGRAMS 70  - how many executable files are possible for each folder from MAX_PROTECTED_PATHS
+    #define MAX_PROTECTED_PATHS 5000   - maximum number of protected folders
+    #define MAX_ALLOWED_PROGRAMS 80  - how many executable files are possible for each folder from MAX_PROTECTED_PATHS
     #define MAX_DEPTH_FOR_APP 16 - maximum nesting level of executable file paths
     #define MAX_DEPTH_FOR_PATH 64 - maximum nesting level of protected folder paths
     #define MAX_NAME_LEN_FOR_LOG 10 - for logging only, the maximum length of the file name
@@ -311,8 +311,8 @@ For the eBPF module
 For the loader
 ```text
     #define MAX_LINE_LEN 1024 - maximum line length in the configuration file
-    #define MAX_PROTECTED_PATHS 3000  - maximum number of protected folders
-    #define MAX_ALLOWED_PROGRAMS 70 - how many executable files are possible for each folder from MAX_PROTECTED_PATHS
+    #define MAX_PROTECTED_PATHS 5000  - maximum number of protected folders
+    #define MAX_ALLOWED_PROGRAMS 80 - how many executable files are possible for each folder from MAX_PROTECTED_PATHS
     #define MAX_PATH_LEN 256 - maximum length of the path to a file or folder
     #define CHECK_INTERVAL 5 - the period of checking the config for changes
     #define RETRY_INTERVAL 15 - the period for checking files for availability or deletion
