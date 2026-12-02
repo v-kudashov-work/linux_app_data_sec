@@ -156,10 +156,6 @@ static int template_count = 0;
 static int config_enabled = 0;
 static time_t config_mtime = 0;
 
-// Тихий режим повторного парсинга (периодические сканы): без INFO-простыни
-// в syslog. Новые программы логируются с путём, уже известные — молча.
-static int parse_quiet = 0;
-
 // ============================================================================
 // СТРУКТУРЫ ДЛЯ SCAN_MOUNT
 // ============================================================================
@@ -192,7 +188,7 @@ static int sync_config_to_entries(struct bpf_object *obj,
                                   int temp_config_enabled);
 static int parse_config_to_temp(struct protect_entry **temp_entries, int *temp_count,
                                 struct protect_template **temp_templates, int *temp_template_count,
-                                int *temp_config_enabled);
+                                int *temp_config_enabled, int parse_quiet);
 static int load_single_entry(struct bpf_object *obj, struct protect_entry *entry);
 static int scan_templates_and_load(struct bpf_object *obj);
 static int config_changed(void);
@@ -971,7 +967,10 @@ static int sync_config_to_entries(struct bpf_object *obj,
 
 static int parse_config_to_temp(struct protect_entry **temp_entries, int *temp_count,
                                 struct protect_template **temp_templates, int *temp_template_count,
-                                int *temp_config_enabled) {
+                                int *temp_config_enabled, int parse_quiet) {
+
+    // parse_quiet == 1 - Тихий режим повторного парсинга (периодические сканы): без INFO-простыни
+// в syslog. Новые программы логируются с путём, уже известные — молча.
 
     DEBUG_PRINT("parse_config_to_temp: start");
 
@@ -1394,11 +1393,9 @@ static int scan_all_app_in_entries(struct bpf_object *obj) {
     // Повторный парсинг не должен сдвигать config_mtime, иначе
     // config_changed() пропустит реальное изменение конфига
     time_t saved_mtime = config_mtime;
-    parse_quiet = 1;
     int rc = parse_config_to_temp(&temp_entries, &temp_count,
                                   &temp_templates, &temp_template_count,
-                                  &temp_config_enabled);
-    parse_quiet = 0;
+                                  &temp_config_enabled, 1);
     config_mtime = saved_mtime;
     if (rc != 0) {
         free(temp_entries);
@@ -2106,7 +2103,7 @@ int main(int argc, char **argv) {
 
     check_new_home_directories(bpf_obj, 1);
 
-    if (parse_config_to_temp(&temp_entries, &temp_count, &temp_templates, &temp_template_count, &temp_config_enabled) != 0) {
+    if (parse_config_to_temp(&temp_entries, &temp_count, &temp_templates, &temp_template_count, &temp_config_enabled, 0) != 0) {
         SYSLOG_ERR("Failed to parse config");
         closelog();
         return 1;
@@ -2278,7 +2275,7 @@ int main(int argc, char **argv) {
 
                 if (parse_config_to_temp(&new_temp_entries, &new_temp_count,
                                          &new_temp_templates, &new_temp_template_count,
-                                         &new_temp_config_enabled) != 0) {
+                                         &new_temp_config_enabled, 0) != 0) {
                     SYSLOG_ERR("Failed to parse config after change");
                     pthread_mutex_unlock(&scan_mutex);
                     continue;
