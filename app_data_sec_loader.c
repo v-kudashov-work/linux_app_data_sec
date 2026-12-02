@@ -1006,7 +1006,9 @@ static int parse_config_to_temp(struct protect_entry **temp_entries, int *temp_c
 
     FILE *fp = fopen(CONFIG_PATH, "r");
     if (!fp) {
-        SYSLOG_WARN("Config file %s not found", CONFIG_PATH);
+        if (!parse_quiet) {
+            SYSLOG_WARN("Config file %s not found", CONFIG_PATH);
+        }
         free(*temp_entries);
         free(*temp_templates);
         *temp_entries = NULL;
@@ -1059,10 +1061,14 @@ static int parse_config_to_temp(struct protect_entry **temp_entries, int *temp_c
                 while (*value == ' ' || *value == '\t') value++;
                 if (strcmp(value, "yes") == 0 || strcmp(value, "on") == 0 || strcmp(value, "1") == 0) {
                     new_config_enabled = 1;
-                    SYSLOG_INFO("Config: enabled=yes");
+                    if (!parse_quiet) {
+                        SYSLOG_INFO("Config: enabled=yes");
+                    }
                 } else {
                     new_config_enabled = 0;
-                    SYSLOG_INFO("Config: enabled=no");
+                    if (!parse_quiet) {
+                        SYSLOG_INFO("Config: enabled=no");
+                    }
                 }
             }
             continue;
@@ -1078,7 +1084,9 @@ static int parse_config_to_temp(struct protect_entry **temp_entries, int *temp_c
             while (*ptr == ' ' || *ptr == '\t') ptr++;
 
             if (*ptr == '\0') {
-                SYSLOG_WARN("Config line %d: missing path after protect", line_num);
+                if (!parse_quiet) {
+                    SYSLOG_WARN("Config line %d: missing path after protect", line_num);
+                }
                 continue;
             }
 
@@ -1096,7 +1104,9 @@ static int parse_config_to_temp(struct protect_entry **temp_entries, int *temp_c
 
             char raw_path[MAX_PATH_LEN];
             if (parse_quoted_string((const char **)&ptr, raw_path, MAX_PATH_LEN) != 0) {
-                SYSLOG_WARN("Config line %d: invalid path", line_num);
+                if (!parse_quiet) {
+                    SYSLOG_WARN("Config line %d: invalid path", line_num);
+                }
                 continue;
             }
 
