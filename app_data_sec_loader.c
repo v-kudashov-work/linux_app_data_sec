@@ -30,8 +30,8 @@
 #define CONFIG_PATH "/etc/app_data_sec.conf"
 #define PID_FILE "/run/app_data_sec_loader.pid"
 #define MAX_LINE_LEN 1024
-#define MAX_PROTECTED_PATHS 3000
-#define MAX_ALLOWED_PROGRAMS 70
+#define MAX_PROTECTED_PATHS 5000
+#define MAX_ALLOWED_PROGRAMS 80
 #define MAX_PATH_LEN 256
 #define RETRY_INTERVAL 15
 #define AUTOCONFIG_DIR "/etc/app_data_sec.autoconfig"
