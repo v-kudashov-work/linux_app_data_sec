@@ -1323,10 +1323,104 @@ static int config_changed(void) {
     return 0;
 }
 
-static int scan_all_entries(struct bpf_object *obj) {
-    //TODO добавить сканирование всех программ из конфига
-    // Нужно читать конфиг и в структуры папок добавлять программы, которые появились и удалять которые удалены. Можно сами entries не добавлять и не удалять, так как это не изменение конфига, а только к существующим применять.
+static int scan_all_app_in_entries(struct bpf_object *obj) {
+    // Скан всех программ существующих папок по свежему конфигу.
+    // Сами entries (папки) не добавляются и не удаляются — это не изменение
+    // конфига, а только diff программ: появились в конфиге — добавляем,
+    // исчезли из конфига — снимаем.
+    if (!obj) return -1;
+    if (!config_enabled) return 0;   // выключенный модуль разрулит sync
+
+    struct protect_entry *temp_entries = NULL;
+    struct protect_template *temp_templates = NULL;
+    int temp_count = 0, temp_template_count = 0, temp_config_enabled = 0;
+
+    // Повторный парсинг не должен сдвигать config_mtime, иначе
+    // config_changed() пропустит реальное изменение конфига
+    time_t saved_mtime = config_mtime;
+    int rc = parse_config_to_temp(&temp_entries, &temp_count,
+                                  &temp_templates, &temp_template_count,
+                                  &temp_config_enabled);
+    config_mtime = saved_mtime;
+    if (rc != 0) {
+        free(temp_entries);
+        free(temp_templates);
+        return 0;
+    }
+
+    // Полное отключение/опустошение конфига — территория sync (по mtime)
+    if (!temp_config_enabled || temp_count == 0) {
+        free(temp_entries);
+        free(temp_templates);
+        return 0;
+    }
+
+    int changed = 0;
+
+    for (int i = 0; i < entry_count; i++) {
+        if (entries[i].inode == 0) continue;
+
+        // Находим эту же папку в свежем конфиге по (dev, inode)
+        int ti = -1;
+        for (int m = 0; m < temp_count; m++) {
+            if (temp_entries[m].dev == entries[i].dev &&
+                temp_entries[m].inode == entries[i].inode) {
+                ti = m;
+                break;
+            }
+        }
+        if (ti < 0) continue;   // папки нет в конфиге — разрулит sync
+
+        // Проход 1: удаляем программы, которых больше нет в конфиге
+        for (int k = entries[i].allowed_count - 1; k >= 0; k--) {
+            int prog_found = 0;
+            for (int m = 0; m < temp_entries[ti].allowed_count; m++) {
+                if (temp_entries[ti].allowed_devs[m] == entries[i].allowed_devs[k] &&
+                    temp_entries[ti].allowed_inodes[m] == entries[i].allowed_inodes[k]) {
+                    prog_found = 1;
+                    break;
+                }
+            }
+            if (!prog_found) {
+                SYSLOG_INFO_D("Scan: program removed from %s (dev: %lu, inode: %lu)",
+                              entries[i].path, (unsigned long)entries[i].allowed_devs[k],
+                              (unsigned long)entries[i].allowed_inodes[k]);
+                remove_program_from_entry(obj, i, k);
+                changed = 1;
+            }
+        }
+
+        // Проход 2: добавляем программы, появившиеся в конфиге
+        for (int k = 0; k < temp_entries[ti].allowed_count; k++) {
+            if (temp_entries[ti].allowed_inodes[k] == 0) continue;  // ещё NOT FOUND
+
+            int prog_found = 0;
+            for (int m = 0; m < entries[i].allowed_count; m++) {
+                if (entries[i].allowed_devs[m] == temp_entries[ti].allowed_devs[k] &&
+                    entries[i].allowed_inodes[m] == temp_entries[ti].allowed_inodes[k]) {
+                    prog_found = 1;
+                    break;
+                }
+            }
+            if (!prog_found) {
+                if (add_program_to_folder(obj, &entries[i],
+                                          temp_entries[ti].allowed_devs[k],
+                                          temp_entries[ti].allowed_inodes[k]) == 0) {
+                    SYSLOG_INFO("Scan: program appeared in %s (dev: %lu, inode: %lu)",
+                                entries[i].path,
+                                (unsigned long)temp_entries[ti].allowed_devs[k],
+                                (unsigned long)temp_entries[ti].allowed_inodes[k]);
+                    changed = 1;
+                }
+            }
+        }
+    }
+
+    free(temp_entries);
+    free(temp_templates);
+    return changed;
 }
+
 
 // ============================================================================
 // ПОЛНОЕ СКАНИРОВАНИЕ (DEV)
@@ -1404,7 +1498,7 @@ static void perform_full_scan(struct bpf_object *obj) {
     }
 
     // Проверяем программы в существующих папках
-    if (scan_all_entries(obj) > 0) {
+    if (scan_all_app_in_entries(obj) > 0) {
         changed = 1;
     }
 
