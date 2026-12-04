@@ -31,3 +31,13 @@ Ru
 + Исправлены ошибки при активном добавлении и удалении программ и папок в конфигурации.
 + Добавлена возможность просмотра версии app_data_sec_loader -v
 + Добавлена поддержка файловой системы vboxsf
+
+v0.8.0
+03.12.2026
+En
++ Memory consumption optimization. Now, RAM consumption is less than 40 MB under light load and less than 90 MB at maximum load.
++ Increasing the maximum number of folders to 5,000 and the number of programs per folder to 80.
+
+Ru
++ Оптимизация потребления памяти. Теперь потребление ОЗУ при небольшой загрузке меньше 40Мб, а при максимальной: меньше 90Мб
++ Увеличение максимального количества папок до 5000, программ в папке до 80
