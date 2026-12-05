@@ -2246,16 +2246,14 @@ int main(int argc, char **argv) {
         if (!keep_running) break;
 
         // ============================================================================
-        // ПРОВЕРКА появления новых директорий в папке home
-        // ============================================================================
-        // ============================================================================
-        // ПРОВЕРКА появления новых директорий в папке home
-        // Прогрев: первые HOME_SCAN_WARMUP секунд скан идёт без задержки (каждую
-        // итерацию), чтобы быстро собрать все домашние папки на медленной системе.
-        // После прогрева — обычный интервал HOME_SCAN_INTERVAL.
+        // ПРОВЕРКА появления новых директорий в папке home.
+        // Прогрев: первые HOME_SCAN_WARMUP секунд — опрос каждую итерацию (~0.5 с),
+        // чтобы ловить поздние монтирования /home. Каждая находка продлевает прогрев,
+        // т.к. первый полный скан на медленной системе может длиться дольше прогрева.
+        // После затихания — обычный интервал HOME_SCAN_INTERVAL.
         // ============================================================================
         static time_t last_home_scan = 0;
-        static time_t home_warmup_deadline = 0;   // момент окончания прогрева
+        static time_t home_warmup_deadline = 0;
         static int home_warmup_ended_logged = 0;
 
         if (home_warmup_deadline == 0) {
@@ -2271,11 +2269,17 @@ int main(int argc, char **argv) {
             home_warmup_ended_logged = 1;
         }
 
+        int home_found = 0;
         if (home_warmup_active ||
             (now - last_home_scan >= HOME_SCAN_INTERVAL) ||
             rescan_on_signal) {
-            check_new_home_directories(bpf_obj, 0);
+            home_found = check_new_home_directories(bpf_obj, 0);
             last_home_scan = mono_now();
+            if (home_found) {
+                // Идёт загрузка системы — продлеваем быстрый опрос
+                home_warmup_deadline = mono_now() + HOME_SCAN_WARMUP;
+                home_warmup_ended_logged = 0;
+            }
         }
 
         if (!keep_running) break;
