@@ -38,7 +38,8 @@
 #define AUTOCONFIG_TIMESTAMP "/etc/app_data_sec.autoconfig.timestamp"
 #define CONFIG_CHECK_INTERVAL 2
 #define MOUNT_CHECK_INTERVAL 15
-#define HOME_SCAN_INTERVAL 0
+#define HOME_SCAN_INTERVAL 10   // задержка между сканами /home после прогрева (сек)
+#define HOME_SCAN_WARMUP 120    // первые N секунд скан /home выполняется без задержки
 #define MAX_SCAN_MOUNT_PATHS 500 // Максимальное количество путей для scan_mount
 #define HOME_PATH "/home/" // Путь к домашним директориям
 #define MAX_HOME_USERS 1000 //Максимальное количество папок в папке /home/ (количество пользователей)
@@ -2247,8 +2248,32 @@ int main(int argc, char **argv) {
         // ============================================================================
         // ПРОВЕРКА появления новых директорий в папке home
         // ============================================================================
+        // ============================================================================
+        // ПРОВЕРКА появления новых директорий в папке home
+        // Прогрев: первые HOME_SCAN_WARMUP секунд скан идёт без задержки (каждую
+        // итерацию), чтобы быстро собрать все домашние папки на медленной системе.
+        // После прогрева — обычный интервал HOME_SCAN_INTERVAL.
+        // ============================================================================
         static time_t last_home_scan = 0;
-        if ((now - last_home_scan >= HOME_SCAN_INTERVAL) ||  rescan_on_signal) {
+        static time_t home_warmup_deadline = 0;   // момент окончания прогрева
+        static int home_warmup_ended_logged = 0;
+
+        if (home_warmup_deadline == 0) {
+            home_warmup_deadline = mono_now() + HOME_SCAN_WARMUP;
+            SYSLOG_INFO("Home scan warmup active for %d seconds", HOME_SCAN_WARMUP);
+        }
+
+        int home_warmup_active = (now < home_warmup_deadline);
+
+        if (!home_warmup_active && !home_warmup_ended_logged) {
+            SYSLOG_INFO("Home scan warmup finished, switching to interval %d seconds",
+                        HOME_SCAN_INTERVAL);
+            home_warmup_ended_logged = 1;
+        }
+
+        if (home_warmup_active ||
+            (now - last_home_scan >= HOME_SCAN_INTERVAL) ||
+            rescan_on_signal) {
             check_new_home_directories(bpf_obj, 0);
             last_home_scan = mono_now();
         }
