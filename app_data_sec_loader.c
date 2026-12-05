@@ -736,7 +736,8 @@ static int remove_folder_from_entries(struct bpf_object *obj, int entry_idx) {
     memset(&entries[entry_count - 1], 0, sizeof(struct protect_entry));
     entry_count--;
 
-    SYSLOG_INFO("  Folder removed from entries, remaining: %d", entry_count);
+    SYSLOG_INFO("  Folder removed from entries, dev: %d, inode: %d, remaining: %d", folder_dev,
+                folder_inode, entry_count);
     SYSLOG_INFO_D("=== REMOVE FOLDER COMPLETE ===");
     return 0;
 }
@@ -1212,8 +1213,7 @@ static int parse_config_to_temp(struct protect_entry **temp_entries, int *temp_c
                                     entry->path, (unsigned long)entry->dev, (unsigned long)entry->inode);
                     } else {
                         // Тихий режим: ищем эту папку среди существующих entries
-                        // по (dev, inode). Папки нет в entries — молчим: её
-                        // добавит sync при изменении конфига со своим логом.
+                        // по (dev, inode).
                         int ei = -1;
                         for (int q = 0; q < entry_count; q++) {
                             if (entries[q].dev == entry->dev &&
@@ -1223,6 +1223,8 @@ static int parse_config_to_temp(struct protect_entry **temp_entries, int *temp_c
                             }
                         }
                         if (ei >= 0) {
+                            // Существующая папка: логируем только программы,
+                            // которых в ней ещё нет. Старые — молча.
                             for (int j = 0; j < allowed_count && j < MAX_ALLOWED_PROGRAMS; j++) {
                                 if (allowed_inodes[j] == 0) continue;   // NOT FOUND — молча
                                 int prog_exists = 0;
@@ -1236,6 +1238,22 @@ static int parse_config_to_temp(struct protect_entry **temp_entries, int *temp_c
                                 if (!prog_exists) {
                                     SYSLOG_INFO("New program added to %s: %s (dev: %lu, inode: %lu)",
                                                 entries[ei].path, prog_paths_tmp[j],
+                                                (unsigned long)allowed_devs[j],
+                                                (unsigned long)allowed_inodes[j]);
+                                }
+                            }
+                        } else {
+                            // Новая папка (ещё нет в entries): логируем её саму
+                            // и все её программы с путями. Пары в entries и карты
+                            // не добавляем — это сделает sync при изменении конфига.
+                            SYSLOG_INFO("New folder detected (will be added on config change): %s (dev: %lu, inode: %lu)",
+                                        entry->path, (unsigned long)entry->dev, (unsigned long)entry->inode);
+                            for (int j = 0; j < allowed_count && j < MAX_ALLOWED_PROGRAMS; j++) {
+                                if (allowed_inodes[j] == 0) {
+                                    SYSLOG_WARN("  Program NOT FOUND (will retry): %s", prog_paths_tmp[j]);
+                                } else {
+                                    SYSLOG_INFO("  Program: %s (dev: %lu, inode: %lu)",
+                                                prog_paths_tmp[j],
                                                 (unsigned long)allowed_devs[j],
                                                 (unsigned long)allowed_inodes[j]);
                                 }
