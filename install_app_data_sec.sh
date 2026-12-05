@@ -526,16 +526,19 @@ configure_bpf_lsm() {
         return 0
     fi
 
-    mkdir -p "$BACKUP_DIR"
+    mkdir -p "$BACKUP_DIR" || {
+        echo -e "${RED}[ERROR]${NC} Failed to create backup directory: $BACKUP_DIR"
+        exit 1
+    }
 
     # ---- Вариант 1: GRUB присутствует ----
     if [ -f "/etc/default/grub" ]; then
         BACKUP_FILE="$BACKUP_DIR/grub_default.$(date +%Y%m%d_%H%M%S).backup"
         echo -e "${BLUE}[INFO]${NC} Creating backup: $BACKUP_FILE"
         cp /etc/default/grub "$BACKUP_FILE" || {
-            echo -e "${RED}[ERROR]${NC} Failed to create backup"
-            echo -e "${YELLOW}[INFO]${NC} Continuing installation without changing GRUB"
-            return 0
+            echo -e "${RED}[ERROR]${NC} Failed to create backup of /etc/default/grub"
+            echo -e "${RED}[ERROR]${NC} Aborting: cannot safely modify bootloader config"
+            exit 1
         }
 
         # Находим строку с GRUB_CMDLINE_LINUX_DEFAULT
@@ -567,6 +570,11 @@ configure_bpf_lsm() {
 
             # Обновляем GRUB
             sed -i "s/^GRUB_CMDLINE_LINUX_DEFAULT=.*/GRUB_CMDLINE_LINUX_DEFAULT=\"$NEW_CMDLINE\"/" /etc/default/grub
+            if ! grep "^GRUB_CMDLINE_LINUX_DEFAULT=" /etc/default/grub | grep -q "lsm="; then
+                echo -e "${RED}[ERROR]${NC} Failed to modify GRUB config (lsm= missing after edit)"
+                cp "$BACKUP_FILE" /etc/default/grub
+                exit 1
+            fi
         else
             # GRUB_CMDLINE_LINUX_DEFAULT нет, создаём с lsm=bpf
             echo -e "${BLUE}[INFO]${NC} Creating GRUB_CMDLINE_LINUX_DEFAULT with lsm=bpf..."
@@ -583,7 +591,8 @@ configure_bpf_lsm() {
             update-grub && echo -e "${GREEN}[OK]${NC} GRUB updated" || {
                 echo -e "${RED}[ERROR]${NC} Failed to update GRUB, restoring backup"
                 cp "$BACKUP_FILE" /etc/default/grub
-                return 0
+                echo -e "${RED}[ERROR]${NC} Aborting: bootloader config unchanged, install cannot continue safely"
+                exit 1
             }
         elif command -v grub2-mkconfig &> /dev/null; then
             grub2-mkconfig -o /boot/grub2/grub.cfg && echo -e "${GREEN}[OK]${NC} GRUB updated" || {
@@ -607,9 +616,9 @@ configure_bpf_lsm() {
         BACKUP_FILE="$BACKUP_DIR/extlinux.conf.$(date +%Y%m%d_%H%M%S).backup"
         echo -e "${BLUE}[INFO]${NC} Creating backup: $BACKUP_FILE"
         cp /boot/extlinux/extlinux.conf "$BACKUP_FILE" || {
-            echo -e "${RED}[ERROR]${NC} Failed to create backup"
-            echo -e "${YELLOW}[INFO]${NC} Continuing installation without changes"
-            return 0
+            echo -e "${RED}[ERROR]${NC} Failed to create backup of /boot/extlinux/extlinux.conf"
+            echo -e "${RED}[ERROR]${NC} Aborting: cannot safely modify bootloader config"
+            exit 1
         }
 
         # Ищем append/APPEND строку; добавляем bpf в существующий lsm= или дописываем lsm=bpf
@@ -617,9 +626,23 @@ configure_bpf_lsm() {
             if grep -qi "lsm=" /boot/extlinux/extlinux.conf; then
                 echo -e "${BLUE}[INFO]${NC} Adding bpf to existing lsm=..."
                 sed -i -E '/^[Aa][Pp][Pp][Ee][Nn][Dd]/{/lsm=/s/lsm=([^ ]*,)?([^ ]*)/lsm=\2,bpf/}' /boot/extlinux/extlinux.conf
+                # Проверяем, что bpf реально попал в конфиг; при сбое — откат и прерывание
+                if ! grep -i "^append" /boot/extlinux/extlinux.conf | grep -q "lsm=.*bpf"; then
+                    echo -e "${RED}[ERROR]${NC} Failed to modify extlinux.conf (lsm= with bpf not present after edit)"
+                    cp "$BACKUP_FILE" /boot/extlinux/extlinux.conf
+                    echo -e "${RED}[ERROR]${NC} Aborting: original config restored"
+                    exit 1
+                fi
             else
                 echo -e "${BLUE}[INFO]${NC} Adding lsm=bpf to append line..."
                 sed -i -E '/^[Aa][Pp][Pp][Ee][Nn][Dd]/s/$/ lsm=bpf/' /boot/extlinux/extlinux.conf
+                # Проверяем, что bpf реально попал в конфиг; при сбое — откат и прерывание
+                if ! grep -i "^append" /boot/extlinux/extlinux.conf | grep -q "lsm=.*bpf"; then
+                    echo -e "${RED}[ERROR]${NC} Failed to modify extlinux.conf (lsm= with bpf not present after edit)"
+                    cp "$BACKUP_FILE" /boot/extlinux/extlinux.conf
+                    echo -e "${RED}[ERROR]${NC} Aborting: original config restored"
+                    exit 1
+                fi
             fi
         else
             echo -e "${YELLOW}[WARNING]${NC} No append line found in extlinux.conf"
@@ -660,8 +683,8 @@ if ! cat /sys/kernel/security/lsm 2>/dev/null | grep -q "bpf"; then
     # Спрашиваем пользователя
     read -p "Configure BPF LSM in GRUB now? (y/N) " -n 1 -r
     echo
-if [[ $REPLY =~ ^[Yy]$ ]]; then
-        configure_bpf_lsm || true
+    if [[ $REPLY =~ ^[Yy]$ ]]; then
+        configure_bpf_lsm
         echo -e "${GREEN}[INFO]${NC} BPF LSM configuration step finished"
     else
         echo -e "${YELLOW}[INFO]${NC} Skipping BPF LSM configuration"
