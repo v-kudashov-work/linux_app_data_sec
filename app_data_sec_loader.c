@@ -2288,7 +2288,7 @@ int main(int argc, char **argv) {
         // Проверка изменений конфига
         static time_t last_config_changed_check = 0;
         if ((now - last_config_changed_check >= CONFIG_CHECK_INTERVAL) || rescan_on_signal) {
-            if (config_changed()) {
+            if (rescan_on_signal || config_changed() ) {
                 SYSLOG_INFO_D("Config change: waiting for sync mutex...");
                 pthread_mutex_lock(&scan_mutex);
                 SYSLOG_INFO_D("Config change: mutex acquired");
