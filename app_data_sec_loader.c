@@ -200,6 +200,15 @@ static void add_processed_home_user(const char *username);
 static int check_new_home_directories(struct bpf_object *obj, int without_rescan);
 static void perform_full_scan(struct bpf_object *obj);
 
+// Монотонные секунды: не зависят от коррекций NTP и ручной смены даты.
+// Используется только для расписания сканов в main(), к "настенному"
+// времени отношения не имеет.
+static time_t mono_now(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (time_t)ts.tv_sec;
+}
+
 static int btf_member_offset(struct btf *btf, const char *sname, const char *mname)
 {
     __s32 id = btf__find_by_name_kind(btf, sname, BTF_KIND_STRUCT);
@@ -2220,7 +2229,7 @@ int main(int argc, char **argv) {
     SYSLOG_INFO("Entering main loop...");
 
     while (keep_running) {
-        time_t now = time(NULL);
+        time_t now = mono_now();
 
         // ============================================================================
         // ИЗМЕНЕНИЕ 3: ПРОВЕРКА СИГНАЛА ДЛЯ ПРИНУДИТЕЛЬНОГО СКАНИРОВАНИЯ
@@ -2232,7 +2241,7 @@ int main(int argc, char **argv) {
             SYSLOG_INFO("Processing forced scan request from signal");
         }
 
-        now = time(NULL);
+        now = mono_now();
         if (!keep_running) break;
 
         // ============================================================================
@@ -2241,7 +2250,7 @@ int main(int argc, char **argv) {
         static time_t last_home_scan = 0;
         if ((now - last_home_scan >= HOME_SCAN_INTERVAL) ||  rescan_on_signal) {
             check_new_home_directories(bpf_obj, 0);
-            last_home_scan = now;
+            last_home_scan = mono_now();
         }
 
         if (!keep_running) break;
@@ -2251,7 +2260,7 @@ int main(int argc, char **argv) {
             usleep(500000);
         }
 
-        now = time(NULL);
+        now = mono_now();
         if (!keep_running) break;
 
         // ============================================================================
@@ -2263,10 +2272,10 @@ int main(int argc, char **argv) {
                 SYSLOG_INFO("scan_mount: mount change detected, running full scan...");
                 perform_full_scan(bpf_obj);
             }
-            last_scan_mount_check = now;
+            last_scan_mount_check = mono_now();
         }
 
-        now = time(NULL);
+        now = mono_now();
         if (!keep_running) break;
 
         // Проверка изменений конфига
@@ -2313,10 +2322,10 @@ int main(int argc, char **argv) {
                 SYSLOG_INFO_D("Config change: releasing mutex");
                 pthread_mutex_unlock(&scan_mutex);
             }
-            last_config_changed_check = now;
+            last_config_changed_check = mono_now();
         }
 
-        now = time(NULL);
+        now = mono_now();
         if (!keep_running) break;
 
         if ((now - last_folder_check >= RETRY_INTERVAL) || rescan_on_signal) {
@@ -2324,7 +2333,7 @@ int main(int argc, char **argv) {
             // ИЗМЕНЕНИЕ 2: ИСПОЛЬЗУЕМ perform_full_scan() ВМЕСТО РАЗРОЗНЕННЫХ СКАНИРОВАНИЙ
             // ============================================================================
             perform_full_scan(bpf_obj);
-            last_folder_check = now;
+            last_folder_check = mono_now();
         }
 
         rescan_on_signal = 0;
