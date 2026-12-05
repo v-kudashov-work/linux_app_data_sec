@@ -490,7 +490,8 @@ configure_bpf_lsm() {
     # Проверяем текущий LSM
     if [ ! -f "/sys/kernel/security/lsm" ]; then
         echo -e "${YELLOW}[WARNING]${NC} /sys/kernel/security/lsm not found"
-        return 1
+        echo -e "${YELLOW}[INFO]${NC} Continuing without BPF LSM check (module may still work)"
+        return 0
     fi
 
     CURRENT_LSM=$(cat /sys/kernel/security/lsm)
@@ -504,123 +505,145 @@ configure_bpf_lsm() {
     echo -e "${YELLOW}[WARNING]${NC} BPF LSM not enabled"
     echo -e "${YELLOW}[INFO]${NC} Current LSM: $CURRENT_LSM"
     echo ""
-    echo -e "${BLUE}To enable BPF LSM, add 'bpf' to the lsm= parameter.${NC}"
-    echo -e "${BLUE}This requires editing GRUB and rebooting.${NC}"
-    echo -e "${BLUE}Please restart the installation after the reboot.${NC}"
-    echo ""
 
     read -p "Configure BPF LSM now? (y/N) " -n 1 -r
     echo
     if [[ ! $REPLY =~ ^[Yy]$ ]]; then
-        echo -e "${YELLOW}[INFO]${NC} Skipping GRUB configuration"
+        echo -e "${YELLOW}[INFO]${NC} Skipping bootloader configuration"
         echo -e "${YELLOW}[INFO]${NC} Manual steps:"
-        echo "  1. sudo nano /etc/default/grub"
-        echo "  2. Add 'bpf' to lsm= (preserve existing modules)"
-        echo "  3. sudo update-grub && sudo reboot"
+        if [ -f "/etc/default/grub" ]; then
+            echo "  1. sudo nano /etc/default/grub"
+            echo "  2. Add 'bpf' to lsm= (preserve existing modules)"
+            echo "  3. sudo update-grub && sudo reboot"
+        else
+            echo "  No GRUB found (U-Boot/extlinux system)."
+            echo "  1. Edit the kernel cmdline in /boot/extlinux/extlinux.conf"
+            echo "     (or your boot script config: /boot/boot.cmd, repkaEnv.txt)"
+            echo "  2. Add 'bpf' to lsm= or append= line (preserve existing modules)"
+            echo "  3. Regenerate boot.scr if needed: mkimage -A arm -T script -C none -n 'Boot script' -d /boot/boot.cmd /boot/boot.scr"
+            echo "  4. Reboot"
+        fi
         return 0
     fi
 
-    # Проверяем GRUB
-    if [ ! -f "/etc/default/grub" ]; then
-        echo -e "${RED}[ERROR]${NC} /etc/default/grub not found"
-        return 1
-    fi
-
-    # Создаём бэкап
-    BACKUP_DIR="/root/app_data_sec_backup"
     mkdir -p "$BACKUP_DIR"
-    BACKUP_FILE="$BACKUP_DIR/grub_default.$(date +%Y%m%d_%H%M%S).backup"
 
-    echo -e "${BLUE}[INFO]${NC} Creating backup: $BACKUP_FILE"
-    cp /etc/default/grub "$BACKUP_FILE" || {
-        echo -e "${RED}[ERROR]${NC} Failed to create backup"
-        return 1
-    }
-    echo -e "${GREEN}[OK]${NC} Backup created"
+    # ---- Вариант 1: GRUB присутствует ----
+    if [ -f "/etc/default/grub" ]; then
+        BACKUP_FILE="$BACKUP_DIR/grub_default.$(date +%Y%m%d_%H%M%S).backup"
+        echo -e "${BLUE}[INFO]${NC} Creating backup: $BACKUP_FILE"
+        cp /etc/default/grub "$BACKUP_FILE" || {
+            echo -e "${RED}[ERROR]${NC} Failed to create backup"
+            echo -e "${YELLOW}[INFO]${NC} Continuing installation without changing GRUB"
+            return 0
+        }
 
-    # Находим строку с GRUB_CMDLINE_LINUX_DEFAULT
-    if grep -q "^GRUB_CMDLINE_LINUX_DEFAULT=" /etc/default/grub; then
-        CURRENT_CMDLINE=$(grep "^GRUB_CMDLINE_LINUX_DEFAULT=" /etc/default/grub | sed 's/GRUB_CMDLINE_LINUX_DEFAULT="\(.*\)"/\1/')
+        # Находим строку с GRUB_CMDLINE_LINUX_DEFAULT
+        if grep -q "^GRUB_CMDLINE_LINUX_DEFAULT=" /etc/default/grub; then
+            CURRENT_CMDLINE=$(grep "^GRUB_CMDLINE_LINUX_DEFAULT=" /etc/default/grub | sed 's/GRUB_CMDLINE_LINUX_DEFAULT="\(.*\)"/\1/')
 
-        # Проверяем, есть ли lsm=
-        if echo "$CURRENT_CMDLINE" | grep -q "lsm="; then
-            # lsm= есть, добавляем bpf если его нет
-            if echo "$CURRENT_CMDLINE" | grep -q "lsm=.*bpf"; then
-                echo -e "${GREEN}[OK]${NC} bpf already in lsm= (should not happen)"
-                return 0
-            fi
-
-            # Добавляем bpf в конец существующего списка lsm=
-            echo -e "${BLUE}[INFO]${NC} Adding bpf to existing lsm=..."
-
-            # Проверяем, что lsm= не заканчивается на запятую
-            if echo "$CURRENT_CMDLINE" | grep -q "lsm=.*,$"; then
-                # Уже есть запятая в конце
-                NEW_CMDLINE=$(echo "$CURRENT_CMDLINE" | sed 's/lsm=\([^ ]*\)/lsm=\1bpf/')
+            # Проверяем, есть ли lsm=
+            if echo "$CURRENT_CMDLINE" | grep -q "lsm="; then
+              # lsm= есть, добавляем bpf если его нет
+                if echo "$CURRENT_CMDLINE" | grep -q "lsm=.*bpf"; then
+                    echo -e "${GREEN}[OK]${NC} bpf already in lsm="
+                    return 0
+                fi
+                # Добавляем bpf в конец существующего списка lsm=
+                echo -e "${BLUE}[INFO]${NC} Adding bpf to existing lsm=..."
+                # Проверяем, что lsm= не заканчивается на запятую
+                if echo "$CURRENT_CMDLINE" | grep -q "lsm=.*,$"; then
+                  # Уже есть запятая в конце
+                    NEW_CMDLINE=$(echo "$CURRENT_CMDLINE" | sed 's/lsm=\([^ ]*\)/lsm=\1bpf/')
+                else
+                  # Добавляем запятую и bpf
+                    NEW_CMDLINE=$(echo "$CURRENT_CMDLINE" | sed 's/lsm=\([^ ]*\)/lsm=\1,bpf/')
+                fi
             else
-                # Добавляем запятую и bpf
-                NEW_CMDLINE=$(echo "$CURRENT_CMDLINE" | sed 's/lsm=\([^ ]*\)/lsm=\1,bpf/')
+              # lsm= нет, добавляем только bpf (без других модулей)
+                echo -e "${BLUE}[INFO]${NC} Adding lsm=bpf..."
+                NEW_CMDLINE="$CURRENT_CMDLINE lsm=bpf"
             fi
+
+            # Обновляем GRUB
+            sed -i "s/^GRUB_CMDLINE_LINUX_DEFAULT=.*/GRUB_CMDLINE_LINUX_DEFAULT=\"$NEW_CMDLINE\"/" /etc/default/grub
         else
-            # lsm= нет, добавляем только bpf (без других модулей)
-            echo -e "${BLUE}[INFO]${NC} Adding lsm=bpf..."
-            NEW_CMDLINE="$CURRENT_CMDLINE lsm=bpf"
+            # GRUB_CMDLINE_LINUX_DEFAULT нет, создаём с lsm=bpf
+            echo -e "${BLUE}[INFO]${NC} Creating GRUB_CMDLINE_LINUX_DEFAULT with lsm=bpf..."
+            echo 'GRUB_CMDLINE_LINUX_DEFAULT="quiet splash lsm=bpf"' >> /etc/default/grub
         fi
+
+        # Показываем изменения
+        echo -e "\n${BLUE}[INFO]${NC} New GRUB configuration:"
+        grep "^GRUB_CMDLINE_LINUX_DEFAULT=" /etc/default/grub
 
         # Обновляем GRUB
-        sed -i "s/^GRUB_CMDLINE_LINUX_DEFAULT=.*/GRUB_CMDLINE_LINUX_DEFAULT=\"$NEW_CMDLINE\"/" /etc/default/grub
-
-    else
-        # GRUB_CMDLINE_LINUX_DEFAULT нет, создаём с lsm=bpf
-        echo -e "${BLUE}[INFO]${NC} Creating GRUB_CMDLINE_LINUX_DEFAULT with lsm=bpf..."
-        echo 'GRUB_CMDLINE_LINUX_DEFAULT="quiet splash lsm=bpf"' >> /etc/default/grub
-    fi
-
-    # Показываем изменения
-    echo -e "\n${BLUE}[INFO]${NC} New GRUB configuration:"
-    grep "^GRUB_CMDLINE_LINUX_DEFAULT=" /etc/default/grub
-    echo ""
-
-    # Обновляем GRUB
-    echo -e "${BLUE}[INFO]${NC} Updating GRUB..."
-    if command -v update-grub &> /dev/null; then
-        if update-grub; then
-            echo -e "${GREEN}[OK]${NC} GRUB updated"
+        echo -e "${BLUE}[INFO]${NC} Updating GRUB..."
+        if command -v update-grub &> /dev/null; then
+            update-grub && echo -e "${GREEN}[OK]${NC} GRUB updated" || {
+                echo -e "${RED}[ERROR]${NC} Failed to update GRUB, restoring backup"
+                cp "$BACKUP_FILE" /etc/default/grub
+                return 0
+            }
+        elif command -v grub2-mkconfig &> /dev/null; then
+            grub2-mkconfig -o /boot/grub2/grub.cfg && echo -e "${GREEN}[OK]${NC} GRUB updated" || {
+                echo -e "${RED}[ERROR]${NC} Failed to update GRUB, restoring backup"
+                cp "$BACKUP_FILE" /etc/default/grub
+                return 0
+            }
         else
-            echo -e "${RED}[ERROR]${NC} Failed to update GRUB"
-            echo -e "${YELLOW}[INFO]${NC} Restoring backup..."
-            cp "$BACKUP_FILE" /etc/default/grub
-            return 1
+            echo -e "${YELLOW}[WARNING]${NC} update-grub not found, please update manually"
         fi
-    elif command -v grub2-mkconfig &> /dev/null; then
-        if grub2-mkconfig -o /boot/grub2/grub.cfg; then
-            echo -e "${GREEN}[OK]${NC} GRUB updated"
+
+        echo -e "\n${GREEN}[OK]${NC} BPF LSM configured"
+        echo -e "${YELLOW}[INFO]${NC} Reboot required for changes to take effect"
+        return 0
+    fi
+
+    # ---- Вариант 2: GRUB отсутствует — U-Boot/extlinux (Repka Pi и др.) ----
+    echo -e "${BLUE}[INFO]${NC} No GRUB found (U-Boot system), looking for extlinux..."
+
+    if [ -f "/boot/extlinux/extlinux.conf" ]; then
+        BACKUP_FILE="$BACKUP_DIR/extlinux.conf.$(date +%Y%m%d_%H%M%S).backup"
+        echo -e "${BLUE}[INFO]${NC} Creating backup: $BACKUP_FILE"
+        cp /boot/extlinux/extlinux.conf "$BACKUP_FILE" || {
+            echo -e "${RED}[ERROR]${NC} Failed to create backup"
+            echo -e "${YELLOW}[INFO]${NC} Continuing installation without changes"
+            return 0
+        }
+
+        # Ищем append/APPEND строку; добавляем bpf в существующий lsm= или дописываем lsm=bpf
+        if grep -qi "^append" /boot/extlinux/extlinux.conf; then
+            if grep -qi "lsm=" /boot/extlinux/extlinux.conf; then
+                echo -e "${BLUE}[INFO]${NC} Adding bpf to existing lsm=..."
+                sed -i -E '/^[Aa][Pp][Pp][Ee][Nn][Dd]/{/lsm=/s/lsm=([^ ]*,)?([^ ]*)/lsm=\2,bpf/}' /boot/extlinux/extlinux.conf
+            else
+                echo -e "${BLUE}[INFO]${NC} Adding lsm=bpf to append line..."
+                sed -i -E '/^[Aa][Pp][Pp][Ee][Nn][Dd]/s/$/ lsm=bpf/' /boot/extlinux/extlinux.conf
+            fi
         else
-            echo -e "${RED}[ERROR]${NC} Failed to update GRUB"
-            cp "$BACKUP_FILE" /etc/default/grub
-            return 1
+            echo -e "${YELLOW}[WARNING]${NC} No append line found in extlinux.conf"
+            echo -e "${YELLOW}[INFO]${NC} Continuing installation without changes"
+            return 0
         fi
-    else
-        echo -e "${YELLOW}[WARNING]${NC} update-grub not found, please update manually"
+
+        echo -e "\n${BLUE}[INFO]${NC} New extlinux configuration:"
+        grep -i "^append" /boot/extlinux/extlinux.conf
+        echo ""
+        echo -e "${GREEN}[OK]${NC} BPF LSM configured for U-Boot"
+        echo -e "${YELLOW}[INFO]${NC} Reboot required for changes to take effect"
+        return 0
     fi
 
-    echo -e "\n${GREEN}[OK]${NC} BPF LSM configured"
-    echo -e "${YELLOW}[INFO]${NC} Reboot required for changes to take effect"
-    echo ""
-
-    read -p "Please restart the installation after the reboot. Reboot now? (y/N) " -n 1 -r
-    echo
-    if [[ $REPLY =~ ^[Yy]$ ]]; then
-        echo -e "${BLUE}[INFO]${NC} Rebooting in 5 seconds..."
-        sleep 5
-        reboot
-    else
-        echo -e "${YELLOW}[INFO]${NC} Please reboot manually when ready"
-    fi
-
+    # ---- Вариант 3: ни GRUB, ни extlinux — только инструкция ----
+    echo -e "${YELLOW}[WARNING]${NC} Neither GRUB nor /boot/extlinux/extlinux.conf found"
+    echo -e "${YELLOW}[INFO]${NC} Add 'bpf' to the kernel cmdline via your bootloader config manually:"
+    echo "  - /boot/extlinux/extlinux.conf (U-Boot: append ... lsm=...,bpf)"
+    echo "  - /boot/boot.cmd -> boot.scr (if used)"
+    echo "  - /boot/repkaEnv.txt (Repka Pi specific parameters)"
+    echo -e "${YELLOW}[INFO]${NC} Continuing installation anyway"
     return 0
 }
-
 
 # ============================================================================
 # ПРОВЕРКА И НАСТРОЙКА BPF LSM
@@ -637,12 +660,9 @@ if ! cat /sys/kernel/security/lsm 2>/dev/null | grep -q "bpf"; then
     # Спрашиваем пользователя
     read -p "Configure BPF LSM in GRUB now? (y/N) " -n 1 -r
     echo
-    if [[ $REPLY =~ ^[Yy]$ ]]; then
-        configure_bpf_lsm
-        # Если была настроена и требуется перезагрузка, инсталляция продолжится после reboot
-        if [ $? -eq 0 ]; then
-            echo -e "${GREEN}[OK]${NC} BPF LSM configured"
-        fi
+if [[ $REPLY =~ ^[Yy]$ ]]; then
+        configure_bpf_lsm || true
+        echo -e "${GREEN}[INFO]${NC} BPF LSM configuration step finished"
     else
         echo -e "${YELLOW}[INFO]${NC} Skipping BPF LSM configuration"
         echo -e "${YELLOW}[WARNING]${NC} app_data_sec will NOT work without BPF LSM!"
@@ -686,8 +706,13 @@ if [ -f "/sys/kernel/security/lsm" ]; then
         echo -e "${GREEN}[OK]${NC} BPF LSM enabled: $LSM"
     else
         echo -e "${YELLOW}[WARNING]${NC} BPF LSM not found in: $LSM"
-        echo -e "${YELLOW}[INFO]${NC} To enable, add 'bpf' to lsm= in /etc/default/grub"
-        echo -e "${YELLOW}[INFO]${NC} Example: GRUB_CMDLINE_LINUX_DEFAULT=\"lsm=lockdown,capability,integrity,bpf\""
+        if [ -f "/etc/default/grub" ]; then
+            echo -e "${YELLOW}[INFO]${NC} To enable, add 'bpf' to lsm= in /etc/default/grub"
+            echo -e "${YELLOW}[INFO]${NC} Example: GRUB_CMDLINE_LINUX_DEFAULT=\"lsm=lockdown,capability,integrity,bpf\""
+        else
+            echo -e "${YELLOW}[INFO]${NC} To enable, add 'bpf' to lsm= in /boot/extlinux/extlinux.conf (U-Boot)"
+            echo -e "${YELLOW}[INFO]${NC} Example: append ... lsm=lockdown,capability,integrity,bpf"
+        fi
     fi
 fi
 
@@ -1670,7 +1695,7 @@ fi
 echo -e "${BLUE}Troubleshooting ALT Linux:${NC}"
 echo "  1. Check kernel support: bpftool feature"
 echo "  2. Check LSM: cat /sys/kernel/security/lsm"
-echo "  3. For BPF LSM: add 'bpf' to lsm= in /etc/default/grub"
+echo "  3. For BPF LSM: add 'bpf' to lsm= (GRUB: /etc/default/grub, U-Boot: /boot/extlinux/extlinux.conf)"
 echo "  4. Check BPF headers: find /usr -name \"bpf_helpers.h\""
 echo "  5. Install packages: apt-get install libbpf-devel kernel-headers-modules-std-def"
 echo ""
