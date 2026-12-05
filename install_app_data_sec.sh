@@ -15,6 +15,7 @@ NC='\033[0m'
 # ============================================================================
 
 WITH_DEFS=0
+FORCE_KERNEL=0
 
 # Парсим аргументы командной строки
 for arg in "$@"; do
@@ -23,12 +24,17 @@ for arg in "$@"; do
             WITH_DEFS=1
             shift
             ;;
+        --force_kernel)
+            FORCE_KERNEL=1
+            shift
+            ;;
         --help|-h)
             echo "Usage: $0 [OPTIONS]"
             echo ""
             echo "Options:"
-            echo "  --with_defs    Enable installation of default application configurations (with interactive selection)"
-            echo "  --help, -h     Show this help message"
+            echo "  --with_defs      Enable installation of default application configurations (with interactive selection)"
+            echo "  --force_kernel   Skip kernel version check (install anyway: file_truncate protection will NOT work on kernels < 5.19)"
+            echo "  --help, -h       Show this help message"
             echo ""
             echo "Without --with_defs, default configurations will NOT be installed."
             exit 0
@@ -66,6 +72,30 @@ echo -e "${BLUE}========================================${NC}\n"
 if [ "$EUID" -ne 0 ]; then
     echo -e "${RED}[ERROR]${NC} This script must be run as root (use sudo)"
     exit 1
+fi
+
+# ============================================================================
+# ПРОВЕРКА ВЕРСИИ ЯДРА (минимум 5.19; обходится ключом --force_kernel)
+# ============================================================================
+
+MIN_KERNEL_VERSION="5.19"
+
+# Отрезаем суффиксы дистрибутива: 6.1.41-std-def-alt1 -> 6.1.41
+RUNNING_KERNEL_VERSION="$(uname -r | sed 's/[-+].*$//')"
+
+if [ "$(printf '%s\n' "$MIN_KERNEL_VERSION" "$RUNNING_KERNEL_VERSION" | sort -V | head -n1)" != "$MIN_KERNEL_VERSION" ]; then
+    if [ "$FORCE_KERNEL" -eq 0 ]; then
+        echo -e "${RED}[ERROR]${NC} Kernel version $RUNNING_KERNEL_VERSION is too old (minimum: $MIN_KERNEL_VERSION)"
+        echo -e "${YELLOW}[INFO]${NC} app_data_sec requires kernel 5.19+ (BPF LSM hook file_truncate)"
+        echo -e "${YELLOW}[INFO]${NC} Please upgrade the kernel and reboot, then run the installer again"
+        echo -e "${YELLOW}[INFO]${NC} To install anyway (file_truncate protection will NOT work): sudo $0 --force_kernel"
+        exit 1
+    fi
+    echo -e "${YELLOW}[WARNING]${NC} Kernel version $RUNNING_KERNEL_VERSION is below minimum $MIN_KERNEL_VERSION (--force_kernel specified)"
+    echo -e "${YELLOW}[WARNING]${NC} file_truncate protection will NOT work on this kernel"
+    echo -e "${YELLOW}[INFO]${NC} All other protections (write/rename/remove/unlink etc.) will work normally"
+else
+    echo -e "${GREEN}[OK]${NC} Kernel version $RUNNING_KERNEL_VERSION (minimum $MIN_KERNEL_VERSION satisfied)"
 fi
 
 # ============================================================================
@@ -1627,6 +1657,7 @@ ${BLUE}Remove protection:${NC}
 ${BLUE}Installation options:${NC}
   Without arguments: install only core components
   With --with_defs: enable interactive installation of default configurations
+  With --force_kernel: install even if kernel is older than 5.19 (file_truncate protection disabled)
 
 EOF
 
