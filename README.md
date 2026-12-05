@@ -318,6 +318,8 @@ For the loader
     #define RETRY_INTERVAL 15 - the period for checking files for availability or deletion
     #define MAX_SCAN_MOUNT_PATHS 500 - maximum number of paths for scan_mount
     #define MAX_HOME_USERS 1000 - maximum number of folders in the /home/ folder (number of users)
+    #define HOME_SCAN_INTERVAL 10 — the delay between scans of /home after warming up (seconds)
+    #define HOME_SCAN_WARMUP 120 — for the first N seconds, the /home scan is performed without a delay
 ```
 
 # Status

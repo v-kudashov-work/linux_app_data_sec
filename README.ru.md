@@ -320,6 +320,8 @@ sudo ./uninstall_app_data_sec.sh
     #define RETRY_INTERVAL 15 - период проверки файлов на доступность или удаление
     #define MAX_SCAN_MOUNT_PATHS 500 - максимальное количество путей для scan_mount
     #define MAX_HOME_USERS 1000 - максимальное количество папок в папке /home/ (количество пользователей)
+    #define HOME_SCAN_INTERVAL 10 - задержка между сканами /home после прогрева (сек)
+    #define HOME_SCAN_WARMUP 120 - первые N секунд скан /home выполняется без задержки
 ```
 
 # Статус

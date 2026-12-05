@@ -38,7 +38,8 @@
 #define AUTOCONFIG_TIMESTAMP "/etc/app_data_sec.autoconfig.timestamp"
 #define CONFIG_CHECK_INTERVAL 2
 #define MOUNT_CHECK_INTERVAL 15
-#define HOME_SCAN_INTERVAL 0
+#define HOME_SCAN_INTERVAL 10   // задержка между сканами /home после прогрева (сек)
+#define HOME_SCAN_WARMUP 120    // первые N секунд скан /home выполняется без задержки
 #define MAX_SCAN_MOUNT_PATHS 500 // Максимальное количество путей для scan_mount
 #define HOME_PATH "/home/" // Путь к домашним директориям
 #define MAX_HOME_USERS 1000 //Максимальное количество папок в папке /home/ (количество пользователей)
@@ -199,6 +200,15 @@ static int is_home_user_processed(const char *username);
 static void add_processed_home_user(const char *username);
 static int check_new_home_directories(struct bpf_object *obj, int without_rescan);
 static void perform_full_scan(struct bpf_object *obj);
+
+// Монотонные секунды: не зависят от коррекций NTP и ручной смены даты.
+// Используется только для расписания сканов в main(), к "настенному"
+// времени отношения не имеет.
+static time_t mono_now(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (time_t)ts.tv_sec;
+}
 
 static int btf_member_offset(struct btf *btf, const char *sname, const char *mname)
 {
@@ -2220,7 +2230,7 @@ int main(int argc, char **argv) {
     SYSLOG_INFO("Entering main loop...");
 
     while (keep_running) {
-        time_t now = time(NULL);
+        time_t now = mono_now();
 
         // ============================================================================
         // ИЗМЕНЕНИЕ 3: ПРОВЕРКА СИГНАЛА ДЛЯ ПРИНУДИТЕЛЬНОГО СКАНИРОВАНИЯ
@@ -2232,16 +2242,44 @@ int main(int argc, char **argv) {
             SYSLOG_INFO("Processing forced scan request from signal");
         }
 
-        now = time(NULL);
+        now = mono_now();
         if (!keep_running) break;
 
         // ============================================================================
-        // ПРОВЕРКА появления новых директорий в папке home
+        // ПРОВЕРКА появления новых директорий в папке home.
+        // Прогрев: первые HOME_SCAN_WARMUP секунд — опрос каждую итерацию (~0.5 с),
+        // чтобы ловить поздние монтирования /home. Каждая находка продлевает прогрев,
+        // т.к. первый полный скан на медленной системе может длиться дольше прогрева.
+        // После затихания — обычный интервал HOME_SCAN_INTERVAL.
         // ============================================================================
         static time_t last_home_scan = 0;
-        if ((now - last_home_scan >= HOME_SCAN_INTERVAL) ||  rescan_on_signal) {
-            check_new_home_directories(bpf_obj, 0);
-            last_home_scan = now;
+        static time_t home_warmup_deadline = 0;
+        static int home_warmup_ended_logged = 0;
+
+        if (home_warmup_deadline == 0) {
+            home_warmup_deadline = mono_now() + HOME_SCAN_WARMUP;
+            SYSLOG_INFO("Home scan warmup active for %d seconds", HOME_SCAN_WARMUP);
+        }
+
+        int home_warmup_active = (now < home_warmup_deadline);
+
+        if (!home_warmup_active && !home_warmup_ended_logged) {
+            SYSLOG_INFO("Home scan warmup finished, switching to interval %d seconds",
+                        HOME_SCAN_INTERVAL);
+            home_warmup_ended_logged = 1;
+        }
+
+        int home_found = 0;
+        if (home_warmup_active ||
+            (now - last_home_scan >= HOME_SCAN_INTERVAL) ||
+            rescan_on_signal) {
+            home_found = check_new_home_directories(bpf_obj, 0);
+            last_home_scan = mono_now();
+            if (home_found) {
+                // Идёт загрузка системы — продлеваем быстрый опрос
+                home_warmup_deadline = mono_now() + HOME_SCAN_WARMUP;
+                home_warmup_ended_logged = 0;
+            }
         }
 
         if (!keep_running) break;
@@ -2251,7 +2289,7 @@ int main(int argc, char **argv) {
             usleep(500000);
         }
 
-        now = time(NULL);
+        now = mono_now();
         if (!keep_running) break;
 
         // ============================================================================
@@ -2263,10 +2301,10 @@ int main(int argc, char **argv) {
                 SYSLOG_INFO("scan_mount: mount change detected, running full scan...");
                 perform_full_scan(bpf_obj);
             }
-            last_scan_mount_check = now;
+            last_scan_mount_check = mono_now();
         }
 
-        now = time(NULL);
+        now = mono_now();
         if (!keep_running) break;
 
         // Проверка изменений конфига
@@ -2313,10 +2351,10 @@ int main(int argc, char **argv) {
                 SYSLOG_INFO_D("Config change: releasing mutex");
                 pthread_mutex_unlock(&scan_mutex);
             }
-            last_config_changed_check = now;
+            last_config_changed_check = mono_now();
         }
 
-        now = time(NULL);
+        now = mono_now();
         if (!keep_running) break;
 
         if ((now - last_folder_check >= RETRY_INTERVAL) || rescan_on_signal) {
@@ -2324,7 +2362,7 @@ int main(int argc, char **argv) {
             // ИЗМЕНЕНИЕ 2: ИСПОЛЬЗУЕМ perform_full_scan() ВМЕСТО РАЗРОЗНЕННЫХ СКАНИРОВАНИЙ
             // ============================================================================
             perform_full_scan(bpf_obj);
-            last_folder_check = now;
+            last_folder_check = mono_now();
         }
 
         rescan_on_signal = 0;
