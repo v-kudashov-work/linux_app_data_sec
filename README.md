@@ -277,7 +277,7 @@ To redirect the output of the eBPF module to the system log and display blocked 
 sudo app_data_sec_messages_to_syslog
 ```
 
-Example of output:
+Example of output (shows only blocked access):
 ```bash
 📊 APP DATA SEC MONITOR
 ═══════════════════════════════════════════════════════════════════════════════

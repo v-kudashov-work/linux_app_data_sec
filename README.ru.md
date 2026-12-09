@@ -279,7 +279,7 @@ sudo journalctl -u app_data_sec_messages -f
 sudo app_data_sec_messages_to_syslog
 ```
 
-Пример вывода:
+Пример вывода (показывает только заблокированный доступ):
 ```bash
 📊 APP DATA SEC MONITOR
 ═══════════════════════════════════════════════════════════════════════════════
