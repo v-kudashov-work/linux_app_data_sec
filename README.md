@@ -83,6 +83,11 @@ Create a configuration file
 
 Offer to add configurations for applications
 
+View the version of the installed module:
+```bash
+app_data_sec_loader -v
+```
+
 # Configuration
   The /configs/ folder contains configurations for some popular programs. You can import all with the command:
 ```bash
@@ -267,9 +272,37 @@ Logging levels (the -l parameter when starting app_data_sec_loader):
 To view logs in syslog, use the app_data_sec_messages service
 sudo journalctl -u app_data_sec_messages -f
 
-To redirect the output of the eBpf module to the system log, you can run app_data_sec_messages_to_syslog as a superuser:
+To redirect the output of the eBPF module to the system log and display blocked folder accesses as a list, you can run app_data_sec_messages_to_syslog as a superuser:
 ```bash
 sudo app_data_sec_messages_to_syslog
+```
+
+Example of output:
+```bash
+📊 APP DATA SEC MONITOR
+═══════════════════════════════════════════════════════════════════════════════
+Total entries: 16
+
+Entry #1
+Timestamp: 2026-12-09 19:15:51
+Folder Full Path: //home/vboxuser/.config/chromium
+Process Hierarchy:
+systemd (PID:1, EXE:/usr/lib/systemd/systemd)
+  |-systemd (PID:1889, EXE:/usr/lib/systemd/systemd)
+    |-app_data_sec_ch (PID:2282, EXE:/usr/local/bin/app_data_sec_checker)
+Operations: OPEN
+---------------------------
+===========================
+Entry #2
+Timestamp: 2026-12-09 19:15:55
+Folder Full Path: //home/vboxuser/.cache/chromium
+Process Hierarchy:
+systemd (PID:1, EXE:/usr/lib/systemd/systemd)
+  |-systemd (PID:1889, EXE:/usr/lib/systemd/systemd)
+    |-app_data_sec_ch (PID:2282, EXE:/usr/local/bin/app_data_sec_checker)
+Operations: OPEN
+---------------------------
+===========================
 ```
 
 or run in the console:
