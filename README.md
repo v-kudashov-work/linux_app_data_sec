@@ -240,12 +240,12 @@ sudo app_data_sec_merge_config /etc/app_data_sec.d/
 ```
 # unprotect when merging app_data_sec_merge_config
 To remove a program from a folder in the merge configuration, you can write the unprotect directive:
-
+```bash
 unprotect <path> [prog1] [prog2] ... - removes programs from the list of allowed ones
 Paths with spaces can be enclosed in quotes: "path with spaces"
 Example: protect "/home/user/My Documents" "/usr/bin/my app"
 Example: protect ~/.secret "/usr/bin/my app" /bin/bash"
-
+```
 This may be useful if the program no longer needs to protect the folder (for example, after updating the application).
 
 # Removing Protection

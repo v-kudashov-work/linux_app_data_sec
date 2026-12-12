@@ -243,12 +243,12 @@ sudo app_data_sec_merge_config /etc/app_data_sec.d/
 
 # unprotect при слиянии app_data_sec_merge_config
     Для удаления программы из папки в конфигурации слияния можно написать директиву unprotect:
-
+```bash
 unprotect <path> [prog1] [prog2] ... - удаляет программы из списка разрешенных
 Пути с пробелами можно заключать в кавычки: "path with spaces"
 Пример: protect "/home/user/My Documents" "/usr/bin/my app"
 Пример: protect ~/.secret "/usr/bin/my app" /bin/bash"
-
+```
     Это может оказаться полезным, если для программы папку больше не нужно защищать (например, после обновления приложения)
 
 # Удаление защиты
