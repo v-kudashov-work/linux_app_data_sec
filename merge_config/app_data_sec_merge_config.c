@@ -11,7 +11,7 @@
 #include <fcntl.h>
 #include <sys/file.h>
 
-#define VERSION "0.6.0"
+#define VERSION "0.6.1"
 #define VERSION_DATE "2026-12-20"
 
 #define MAX_LINE_LEN 1024
@@ -238,9 +238,13 @@ static int parse_config(const char *filename, protect_entry_t **entries, int *co
         trim(line);
         if (is_comment_or_empty(line)) continue;
 
-        if (starts_with(line, "enable")) continue;
+        // Строгая проверка: после ключевого слова должен идти разделитель,
+        // иначе "protectfoo path" примется за директиву protect
+        if (starts_with(line, "enable") &&
+            (line[6] == ' ' || line[6] == '\t' || line[6] == '\0')) continue;
 
-        if (starts_with(line, "protect")) {
+        if (starts_with(line, "protect") &&
+            (line[7] == ' ' || line[7] == '\t' || line[7] == '\0')) {
             char *ptr = line + 7;
             while (*ptr == ' ' || *ptr == '\t') ptr++;
 
@@ -279,7 +283,8 @@ static int parse_config(const char *filename, protect_entry_t **entries, int *co
 
             (*count)++;
         }
-        else if (starts_with(line, "unprotect")) {
+        else if (starts_with(line, "unprotect") &&
+                 (line[9] == ' ' || line[9] == '\t' || line[9] == '\0')) {
             if (!unprotect_entries || !unprotect_count) {
                 fprintf(stderr, "Warning: line %d: unprotect not supported in this context\n", line_num);
                 continue;
@@ -450,6 +455,11 @@ static int write_config(const char *filename, protect_entry_t *entries, int coun
     snprintf(backup, sizeof(backup), "%s.bak", filename);
     snprintf(tmp,    sizeof(tmp),    "%s.tmp", filename);
 
+    // Запоминаем права старого конфига, чтобы восстановить их после rename:
+    // новый файл от fopen получает 0644 & ~umask, а не права прежнего файла
+    struct stat old_st;
+    int have_old_mode = (stat(filename, &old_st) == 0);
+
     // Бэкап — копированием, а не rename: rename перезаписал бы .bak
     // уже новым содержимым при гонке и оригинал потерялся бы
     if (path_exists(filename)) {
@@ -540,7 +550,14 @@ static int write_config(const char *filename, protect_entry_t *entries, int coun
     }
 
     fflush(fp);
-    fsync(fileno(fp));
+    // Проверяем и fsync, и ошибки записи: при переполнении диска или ошибке ФС
+    // нельзя подменять рабочий конфиг усечённым tmp — лучше остаться на старой версии
+    if (fsync(fileno(fp)) != 0 || ferror(fp)) {
+        fprintf(stderr, "Error: failed to write %s: %s\n", tmp, strerror(errno));
+        fclose(fp);
+        unlink(tmp);
+        return -1;          // конфиг и бэкап на месте — состояние не тронуто
+    }
     fclose(fp);
 
     if (rename(tmp, filename) != 0) {            // атомарная подмена
@@ -548,6 +565,15 @@ static int write_config(const char *filename, protect_entry_t *entries, int coun
         unlink(tmp);
         return -1;
     }
+
+    // Восстанавливаем права исходного конфига (Fix 2)
+    if (have_old_mode) {
+        if (chmod(filename, old_st.st_mode & 07777) != 0) {
+            fprintf(stderr, "Warning: cannot preserve permissions on %s: %s\n",
+                    filename, strerror(errno));
+        }
+    }
+
     printf("Config written: %s (%d entries)\n", filename, count);
     return 0;
 }
