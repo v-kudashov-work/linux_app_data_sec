@@ -14,12 +14,13 @@
 #include <fcntl.h>
 #include <sys/file.h>
 #include <inttypes.h>
+#include <sys/wait.h>
 #include <limits.h>
 
 // ============================================================================
 // НАСТРАИВАЕМЫЕ ПАРАМЕТРЫ
 // ============================================================================
-#define VERSION "0.6.0"
+#define VERSION "0.6.1"
 #define VERSION_DATE "2026-12-20"
 
 #define AUTOCONFIG_DIR "/etc/app_data_sec.autoconfig"
@@ -119,7 +120,8 @@ static int autoconfig_changed(void) {
     }
     current_mtime = max_conf_mtime;
 
-    // Читаем сохранённое время (%jd/intmax_t: корректно на любой ширине time_t)
+    // Читаем сохранённое время (%jd/intmax_t: корректно на любой ширине time_t,
+    // в том числе на 32-битных сборках с _TIME_BITS=64)
     FILE *fp = fopen(AUTOCONFIG_TIMESTAMP, "r");
     if (fp) {
         intmax_t saved_tmp = 0;
@@ -143,8 +145,7 @@ static int autoconfig_changed(void) {
             if (fp) {
                 fprintf(fp, "%jd", (intmax_t)current_mtime);
                 fclose(fp);
-                SYSLOG_INFO("Auto-config timestamp updated: %jd",
-                            (intmax_t)current_mtime);
+                SYSLOG_INFO("Auto-config timestamp updated: %jd", (intmax_t)current_mtime);
             }
             return 1;
         }
@@ -181,7 +182,6 @@ static int apply_autoconfig(void) {
     const char *merge_config_paths[] = {
         "/usr/local/bin/app_data_sec_merge_config",
         "/usr/bin/app_data_sec_merge_config",
-        "./app_data_sec_merge_config",
         NULL
     };
 
@@ -306,21 +306,29 @@ static int check_single_instance(void) {
     return 1;
 }
 
-static void remove_pid_file(void) {
-    unlink(PID_FILE);
-    SYSLOG_INFO("PID file removed: %s", PID_FILE);
-}
-
 // ============================================================================
 // ОБРАБОТЧИК СИГНАЛОВ
 // ============================================================================
 
-// В обработчике сигнала нельзя вызывать syslog/printf: они не async-signal-safe
-// (захватывают локи и аллоцируют) — при сигнале во время логирования получили бы дедлок.
-// Только безопасные действия: запись sig_atomic_t и установка флага.
 static void signal_handler(int sig) {
-    last_received_signal = sig;   // SIGTERM и SIGINT обрабатываются одинаково
+    last_received_signal = sig;   // запись sig_atomic_t — async-signal-safe
     keep_running = 0;
+}
+
+// ============================================================================
+// МОНОТОННЫЕ ЧАСЫ ДЛЯ РАСПИСАНИЯ ПРОВЕРОК
+// ============================================================================
+
+// CLOCK_MONOTONIC не зависит от скачков NTP/ручной установки времени:
+// расписание проверок не ломается при переводе часов назад (интервал не
+// «замирает») и не срабатывает раньше срока при скачке вперёд.
+// Сравнение mtime файлов остаётся на настенном времени — это правильно.
+static time_t mono_now(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return time(NULL);   // аварийный fallback, на практике не встречается
+    }
+    return ts.tv_sec;
 }
 
 // ============================================================================
@@ -375,19 +383,17 @@ int main(int argc, char **argv) {
             closelog();
             return 1;
         }
-        atexit(remove_pid_file);
     }
 
-    // Устанавливаем обработчики сигналов (sigaction, без SA_RESTART:
-    // sleep() прервётся сигналом сразу, а не через остаток паузы)
-    {
-        struct sigaction sa;
-        memset(&sa, 0, sizeof(sa));
-        sa.sa_handler = signal_handler;
-        sigemptyset(&sa.sa_mask);
-        sigaction(SIGTERM, &sa, NULL);
-        sigaction(SIGINT, &sa, NULL);
-    }
+    // Устанавливаем обработчики сигналов.
+    // sigaction без SA_RESTART: sleep() гарантированно прерывается сигналом (EINTR),
+    // и сервис завершается сразу, а не через остаток паузы sleep
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = signal_handler;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGTERM, &sa, NULL);
+    sigaction(SIGINT, &sa, NULL);
 
     SYSLOG_INFO("APP DATA SEC AUTOCONFIG STARTING (PID: %d)", getpid());
     SYSLOG_INFO("Version: %s (%s)", VERSION, VERSION_DATE);
@@ -408,10 +414,10 @@ int main(int argc, char **argv) {
     }
 
     // Основной цикл
-    time_t last_check = time(NULL) - AUTOCONFIG_CHECK_INTERVAL - 100;
+    time_t last_check = mono_now() - AUTOCONFIG_CHECK_INTERVAL - 100;
 
     while (keep_running) {
-        time_t now = time(NULL);
+        time_t now = mono_now();
 
         if (now - last_check >= AUTOCONFIG_CHECK_INTERVAL) {
             SYSLOG_INFO_D("Checking for auto-config changes...");
@@ -420,7 +426,9 @@ int main(int argc, char **argv) {
                 SYSLOG_INFO("Auto-config changed, applied");
             }
 
-            last_check = now;
+            // Отсчитываем следующий интервал от КОНЦА проверки: merge_config
+            // может идти секунды, и интервал не должен укорачиваться на это время
+            last_check = mono_now();
         }
 
         // Ждём с проверкой сигналов
@@ -429,7 +437,8 @@ int main(int argc, char **argv) {
         }
     }
 
-    // Сообщение о сигнале логируется здесь, в основном потоке — не в обработчике
+    // Лог о завершении — в основном потоке, а не в обработчике сигнала:
+    // syslog не async-signal-safe и из обработчика вызываться не может
     SYSLOG_INFO("APP DATA SEC AUTOCONFIG EXITING (signal %d received)",
                 last_received_signal);
     closelog();
