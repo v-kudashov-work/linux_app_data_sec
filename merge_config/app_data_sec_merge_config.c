@@ -20,6 +20,10 @@
 #define MAX_ALLOWED_PROGRAMS 80
 #define MAX_CONFIG_FILES 1000
 
+// Unprotect-запросы по природе редки и малы: отдельный лимит,
+// чтобы не держать под них массив на 5000 записей (~100 МБ worst-case)
+#define MAX_UNPROTECT_PATHS 100
+
 typedef struct {
     char path[MAX_PATH_LEN];
     char allowed[MAX_ALLOWED_PROGRAMS][MAX_PATH_LEN];
@@ -216,9 +220,9 @@ static int parse_config(const char *filename, protect_entry_t **entries, int *co
         return -1;
     }
 
-    // Выделяем память для unprotect записей
+    // Выделяем память для unprotect записей (отдельный, меньший лимит)
     if (unprotect_entries && unprotect_count) {
-        *unprotect_entries = calloc(MAX_PROTECTED_PATHS, sizeof(unprotect_entry_t));
+        *unprotect_entries = calloc(MAX_UNPROTECT_PATHS, sizeof(unprotect_entry_t));
         if (!*unprotect_entries) {
             fprintf(stderr, "Error: Failed to allocate memory for unprotect entries\n");
             free(*entries);
@@ -298,8 +302,8 @@ static int parse_config(const char *filename, protect_entry_t **entries, int *co
                 continue;
             }
 
-            if (*unprotect_count >= MAX_PROTECTED_PATHS) {
-                fprintf(stderr, "Warning: line %d: max unprotect entries reached (%d)\n", line_num, MAX_PROTECTED_PATHS);
+            if (*unprotect_count >= MAX_UNPROTECT_PATHS) {
+                fprintf(stderr, "Warning: line %d: max unprotect entries reached (%d)\n", line_num, MAX_UNPROTECT_PATHS);
                 break;
             }
 

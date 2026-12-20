@@ -51,7 +51,7 @@
 
 ## System Requirements
 
-- **Linux Kernel**: version 5.19+ with BPF LSM and BTF (CO-RE) support, 40-90 MB of free RAM
+- **Linux Kernel**: version 5.19+ with BPF LSM and BTF (CO-RE) support, 40-90 MB of free RAM, constantly. Up to 210 MB additional for the duration of the addition to the auto‑configuration
 - **Architecture**: x86_64
 - **Distributions**: ALT Linux, Ubuntu, Debian, Linux Mint. May work but not tested: RHEL/CentOS. Does not work: Fedora.
 - - **File system**: Ext4, Btrfs or vboxsf
