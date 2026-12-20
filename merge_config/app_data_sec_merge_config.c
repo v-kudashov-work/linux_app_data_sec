@@ -11,7 +11,7 @@
 #include <fcntl.h>
 #include <sys/file.h>
 
-#define VERSION "0.6.1"
+#define VERSION "0.8.2"
 #define VERSION_DATE "2026-12-20"
 
 #define MAX_LINE_LEN 1024
