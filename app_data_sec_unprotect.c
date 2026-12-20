@@ -8,8 +8,8 @@
 #include <errno.h>
 
 #define MAX_LINE_LEN 1024
-#define MAX_PATH_LEN 4096
-#define MAX_PATHS 1000
+#define MAX_PATH_LEN 256
+#define MAX_PROTECTED_PATHS 1000
 
 // ============================================================================
 // ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ
@@ -58,7 +58,7 @@ static int path_exists(const char *path) {
 // ПАРСИНГ КОНФИГА И ПОЛУЧЕНИЕ СПИСКА ЗАЩИЩЕННЫХ ПУТЕЙ
 // ============================================================================
 
-static int get_protected_paths(const char *filename, char paths[MAX_PATHS][MAX_PATH_LEN], int *count) {
+static int get_protected_paths(const char *filename, char paths[MAX_PROTECTED_PATHS][MAX_PATH_LEN], int *count) {
     if (!filename || !paths || !count) {
         fprintf(stderr, "Error: NULL pointer passed\n");
         return -1;
@@ -89,8 +89,8 @@ static int get_protected_paths(const char *filename, char paths[MAX_PATHS][MAX_P
                 continue;
             }
 
-            if (*count >= MAX_PATHS) {
-                fprintf(stderr, "Warning: line %d: max paths reached (%d)\n", line_num, MAX_PATHS);
+            if (*count >= MAX_PROTECTED_PATHS) {
+                fprintf(stderr, "Warning: line %d: max paths reached (%d)\n", line_num, MAX_PROTECTED_PATHS);
                 break;
             }
 
@@ -131,7 +131,7 @@ static int remove_protect_entries(const char *main_config, const char *remove_co
     }
 
     // Получаем список путей для удаления
-    char remove_paths[MAX_PATHS][MAX_PATH_LEN];
+    char remove_paths[MAX_PROTECTED_PATHS][MAX_PATH_LEN];
     int remove_count = 0;
 
     printf("Reading remove config: %s\n", remove_config);

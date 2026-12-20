@@ -15,14 +15,14 @@
 #define VERSION_DATE "2026-12-20"
 
 #define MAX_LINE_LEN 1024
-#define MAX_PATH_LEN 4096
-#define MAX_PATHS 1000
-#define MAX_ALLOWED 10
+#define MAX_PATH_LEN 256
+#define MAX_PROTECTED_PATHS 5000
+#define MAX_ALLOWED_PROGRAMS 80
 #define MAX_CONFIG_FILES 1000
 
 typedef struct {
     char path[MAX_PATH_LEN];
-    char allowed[MAX_ALLOWED][MAX_PATH_LEN];
+    char allowed[MAX_ALLOWED_PROGRAMS][MAX_PATH_LEN];
     int allowed_count;
     int is_template;
 } protect_entry_t;
@@ -30,7 +30,7 @@ typedef struct {
 // Структура для хранения запросов на удаление
 typedef struct {
     char path[MAX_PATH_LEN];
-    char allowed[MAX_ALLOWED][MAX_PATH_LEN];
+    char allowed[MAX_ALLOWED_PROGRAMS][MAX_PATH_LEN];
     int allowed_count;
 } unprotect_entry_t;
 
@@ -209,7 +209,7 @@ static int parse_config(const char *filename, protect_entry_t **entries, int *co
     }
 
     // Выделяем память для записей
-    *entries = calloc(MAX_PATHS, sizeof(protect_entry_t));
+    *entries = calloc(MAX_PROTECTED_PATHS, sizeof(protect_entry_t));
     if (!*entries) {
         fprintf(stderr, "Error: Failed to allocate memory\n");
         fclose(fp);
@@ -218,7 +218,7 @@ static int parse_config(const char *filename, protect_entry_t **entries, int *co
 
     // Выделяем память для unprotect записей
     if (unprotect_entries && unprotect_count) {
-        *unprotect_entries = calloc(MAX_PATHS, sizeof(unprotect_entry_t));
+        *unprotect_entries = calloc(MAX_PROTECTED_PATHS, sizeof(unprotect_entry_t));
         if (!*unprotect_entries) {
             fprintf(stderr, "Error: Failed to allocate memory for unprotect entries\n");
             free(*entries);
@@ -253,8 +253,8 @@ static int parse_config(const char *filename, protect_entry_t **entries, int *co
                 continue;
             }
 
-            if (*count >= MAX_PATHS) {
-                fprintf(stderr, "Warning: line %d: max entries reached (%d)\n", line_num, MAX_PATHS);
+            if (*count >= MAX_PROTECTED_PATHS) {
+                fprintf(stderr, "Warning: line %d: max entries reached (%d)\n", line_num, MAX_PROTECTED_PATHS);
                 break;
             }
 
@@ -275,7 +275,7 @@ static int parse_config(const char *filename, protect_entry_t **entries, int *co
                 if (parse_quoted_string((const char **)&ptr, program_path, MAX_PATH_LEN) != 0) {
                     break;
                 }
-                if (program_path[0] != '\0' && entry->allowed_count < MAX_ALLOWED) {
+                if (program_path[0] != '\0' && entry->allowed_count < MAX_ALLOWED_PROGRAMS) {
                     strcpy(entry->allowed[entry->allowed_count], program_path);
                     entry->allowed_count++;
                 }
@@ -298,8 +298,8 @@ static int parse_config(const char *filename, protect_entry_t **entries, int *co
                 continue;
             }
 
-            if (*unprotect_count >= MAX_PATHS) {
-                fprintf(stderr, "Warning: line %d: max unprotect entries reached (%d)\n", line_num, MAX_PATHS);
+            if (*unprotect_count >= MAX_PROTECTED_PATHS) {
+                fprintf(stderr, "Warning: line %d: max unprotect entries reached (%d)\n", line_num, MAX_PROTECTED_PATHS);
                 break;
             }
 
@@ -318,7 +318,7 @@ static int parse_config(const char *filename, protect_entry_t **entries, int *co
                 if (parse_quoted_string((const char **)&ptr, program_path, MAX_PATH_LEN) != 0) {
                     break;
                 }
-                if (program_path[0] != '\0' && entry->allowed_count < MAX_ALLOWED) {
+                if (program_path[0] != '\0' && entry->allowed_count < MAX_ALLOWED_PROGRAMS) {
                     strcpy(entry->allowed[entry->allowed_count], program_path);
                     entry->allowed_count++;
                 }
@@ -406,7 +406,7 @@ static int remove_allowed_programs(protect_entry_t **entries_ptr, int *count,
             int removed_count = 0;
 
             // Создаем новый список разрешенных программ без удаляемых
-            char new_allowed[MAX_ALLOWED][MAX_PATH_LEN];
+            char new_allowed[MAX_ALLOWED_PROGRAMS][MAX_PATH_LEN];
             int new_count = 0;
 
             for (int i = 0; i < entry->allowed_count; i++) {
@@ -745,7 +745,7 @@ int main(int argc, char **argv) {
         printf("  Found %d entries\n", main_count);
     } else {
         printf("Main config not found, will create new\n");
-        main_entries = calloc(MAX_PATHS, sizeof(protect_entry_t));
+        main_entries = calloc(MAX_PROTECTED_PATHS, sizeof(protect_entry_t));
         if (!main_entries) {
             fprintf(stderr, "Error: Failed to allocate memory\n");
             return 1;
@@ -909,7 +909,7 @@ int main(int argc, char **argv) {
 
                 for (int j = 0; j < merge_entry->allowed_count; j++) {
                     if (!is_allowed_exists(existing, merge_entry->allowed[j])) {
-                        if (existing->allowed_count < MAX_ALLOWED) {
+                        if (existing->allowed_count < MAX_ALLOWED_PROGRAMS) {
                             strcpy(existing->allowed[existing->allowed_count], merge_entry->allowed[j]);
                             existing->allowed_count++;
                             new_allowed++;
@@ -927,7 +927,7 @@ int main(int argc, char **argv) {
                     file_skipped++;
                 }
             } else {
-                if (main_count < MAX_PATHS) {
+                if (main_count < MAX_PROTECTED_PATHS) {
                     memcpy(&main_entries[main_count], merge_entry, sizeof(protect_entry_t));
                     main_count++;
                     printf("  Added: %s (%d allowed programs)\n", merge_entry->path, merge_entry->allowed_count);
