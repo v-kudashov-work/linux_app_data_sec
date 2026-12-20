@@ -13,6 +13,8 @@
 #include <signal.h>
 #include <fcntl.h>
 #include <sys/file.h>
+#include <inttypes.h>
+#include <limits.h>
 
 // ============================================================================
 // НАСТРАИВАЕМЫЕ ПАРАМЕТРЫ
@@ -34,6 +36,7 @@
 // ГЛОБАЛЬНЫЕ ПЕРЕМЕННЫЕ
 // ============================================================================
 static volatile int keep_running = 1;
+static volatile sig_atomic_t last_received_signal = 0;
 
 // ============================================================================
 // ЛОГИРОВАНИЕ В SYSLOG
@@ -81,7 +84,8 @@ static int autoconfig_changed(void) {
     }
 
     // Открываем директорию один раз: заодно проверяем наличие .conf
-    // и находим максимальный mtime среди них (ловит и правку существующего файла)
+    // и находим максимальный mtime среди них (ловит и правку существующего файла,
+    // чего не делал mtime самой директории)
     DIR *dir = opendir(AUTOCONFIG_DIR);
     if (!dir) {
         SYSLOG_WARN("Cannot open auto-config directory: %s", AUTOCONFIG_DIR);
@@ -115,11 +119,14 @@ static int autoconfig_changed(void) {
     }
     current_mtime = max_conf_mtime;
 
-    // Читаем сохранённое время
+    // Читаем сохранённое время (%jd/intmax_t: корректно на любой ширине time_t)
     FILE *fp = fopen(AUTOCONFIG_TIMESTAMP, "r");
     if (fp) {
-        if (fscanf(fp, "%ld", &saved_timestamp) == 1) {
-            SYSLOG_INFO_D("Saved timestamp: %ld, current: %ld", saved_timestamp, current_mtime);
+        intmax_t saved_tmp = 0;
+        if (fscanf(fp, "%jd", &saved_tmp) == 1) {
+            saved_timestamp = (time_t)saved_tmp;
+            SYSLOG_INFO_D("Saved timestamp: %jd, current: %jd",
+                          saved_tmp, (intmax_t)current_mtime);
         }
         fclose(fp);
     }
@@ -134,9 +141,10 @@ static int autoconfig_changed(void) {
             // Сохраняем новое время
             FILE* fp = fopen(AUTOCONFIG_TIMESTAMP, "w");
             if (fp) {
-                fprintf(fp, "%ld", current_mtime);
+                fprintf(fp, "%jd", (intmax_t)current_mtime);
                 fclose(fp);
-                SYSLOG_INFO("Auto-config timestamp updated: %ld", current_mtime);
+                SYSLOG_INFO("Auto-config timestamp updated: %jd",
+                            (intmax_t)current_mtime);
             }
             return 1;
         }
@@ -307,11 +315,12 @@ static void remove_pid_file(void) {
 // ОБРАБОТЧИК СИГНАЛОВ
 // ============================================================================
 
+// В обработчике сигнала нельзя вызывать syslog/printf: они не async-signal-safe
+// (захватывают локи и аллоцируют) — при сигнале во время логирования получили бы дедлок.
+// Только безопасные действия: запись sig_atomic_t и установка флага.
 static void signal_handler(int sig) {
-    if (sig == SIGTERM || sig == SIGINT) {
-        SYSLOG_INFO("Received signal %d, shutting down...", sig);
-        keep_running = 0;
-    }
+    last_received_signal = sig;   // SIGTERM и SIGINT обрабатываются одинаково
+    keep_running = 0;
 }
 
 // ============================================================================
@@ -369,9 +378,16 @@ int main(int argc, char **argv) {
         atexit(remove_pid_file);
     }
 
-    // Устанавливаем обработчики сигналов
-    signal(SIGTERM, signal_handler);
-    signal(SIGINT, signal_handler);
+    // Устанавливаем обработчики сигналов (sigaction, без SA_RESTART:
+    // sleep() прервётся сигналом сразу, а не через остаток паузы)
+    {
+        struct sigaction sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sa_handler = signal_handler;
+        sigemptyset(&sa.sa_mask);
+        sigaction(SIGTERM, &sa, NULL);
+        sigaction(SIGINT, &sa, NULL);
+    }
 
     SYSLOG_INFO("APP DATA SEC AUTOCONFIG STARTING (PID: %d)", getpid());
     SYSLOG_INFO("Version: %s (%s)", VERSION, VERSION_DATE);
@@ -413,7 +429,9 @@ int main(int argc, char **argv) {
         }
     }
 
-    SYSLOG_INFO("APP DATA SEC AUTOCONFIG EXITING");
+    // Сообщение о сигнале логируется здесь, в основном потоке — не в обработчике
+    SYSLOG_INFO("APP DATA SEC AUTOCONFIG EXITING (signal %d received)",
+                last_received_signal);
     closelog();
     return 0;
 }
