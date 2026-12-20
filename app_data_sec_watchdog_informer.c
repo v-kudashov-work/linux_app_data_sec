@@ -1,11 +1,14 @@
 // app_data_sec_watchdog_informer.c - Создает файл на рабочем столе при ошибках
+// нативная ротация без system() (command injection закрыт),
+// /dev/null на std-дескрипторах, ограничение XDG-путей /home,
+// цикл записи PID, точное сравнение basename, проверка localtime,
+// чистка косметики (дубли путей, KEEP_FRACTION задействован)
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
-#include <signal.h>
 #include <sys/types.h>
-#include <sys/wait.h>
 #include <syslog.h>
 #include <time.h>
 #include <dirent.h>
@@ -17,6 +20,9 @@
 #include <limits.h>
 #include <sys/stat.h>
 #include <pwd.h>
+
+#define VERSION "0.8.2"
+#define VERSION_DATE "2026-12-20"
 
 // ============================================================================
 // НАСТРАИВАЕМЫЕ ПАРАМЕТРЫ
@@ -77,15 +83,25 @@ static int check_single_instance(void) {
         return 0;
     }
 
+    // PID-файл информационный, настоящий признак единственности - flock.
+    // Пишем циклом с обработкой частичной записи и EINTR,
+    // чтобы в файле не оказался хвост из нулей.
     char pid_str[32];
-    snprintf(pid_str, sizeof(pid_str), "%d\n", getpid());
+    int pid_len = snprintf(pid_str, sizeof(pid_str), "%d\n", getpid());
 
-    ssize_t written = write(fd, pid_str, strlen(pid_str));
-    if (written < 0) {
-        log_message(LOG_WARNING, "Failed to write PID to lock file");
+    size_t done = 0;
+    while (pid_len > 0 && done < (size_t)pid_len) {
+        ssize_t w = write(fd, pid_str + done, (size_t)pid_len - done);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            log_message(LOG_WARNING, "Failed to write PID to lock file: %s", strerror(errno));
+            break;
+        }
+        done += (size_t)w;
     }
 
-    if (ftruncate(fd, strlen(pid_str)) < 0) {
+    // Обрезаем ровно до того, что реально записали (а не до заявленной длины)
+    if (ftruncate(fd, (off_t)done) < 0) {
         log_message(LOG_WARNING, "Failed to truncate lock file");
     }
 
@@ -101,7 +117,6 @@ static int is_process_running(const char *process_name) {
     struct dirent *entry;
     char path[PATH_MAX];
     char cmdline[256];
-    FILE *fp;
     int found = 0;
 
     dir = opendir("/proc");
@@ -112,18 +127,23 @@ static int is_process_running(const char *process_name) {
         if (!isdigit(entry->d_name[0])) continue;
 
         snprintf(path, sizeof(path), "/proc/%s/cmdline", entry->d_name);
-        fp = fopen(path, "r");
+        FILE *fp = fopen(path, "r");
         if (!fp) continue;
 
-        if (fgets(cmdline, sizeof(cmdline), fp)) {
-            if (strstr(cmdline, process_name) != NULL &&
-                strstr(cmdline, "watchdog") == NULL) {
-                found = 1;
-            fclose(fp);
-            break;
-                }
-        }
+        // Читаем только первый argv-элемент: он заканчивается первым NUL.
+        // Точное сравнение basename вместо strstr - устранило ложные
+        // срабатывания (journalctl -u ..., открытые исходники и т.п.)
+        size_t n = fread(cmdline, 1, sizeof(cmdline) - 1, fp);
         fclose(fp);
+        if (n == 0) continue;
+        cmdline[n] = '\0';
+
+        char *slash = strrchr(cmdline, '/');
+        const char *base = slash ? slash + 1 : cmdline;
+        if (strcmp(base, process_name) == 0) {
+            found = 1;
+            break;
+        }
     }
     closedir(dir);
     return found;
@@ -146,6 +166,11 @@ static void get_all_user_homes(char homes[MAX_USERS][PATH_MAX], int *count) {
         if (stat(pw->pw_dir, &st) != 0) continue;
         if (!S_ISDIR(st.st_mode)) continue;
 
+        if (strlen(pw->pw_dir) >= PATH_MAX) {
+            log_message(LOG_WARNING, "Home path too long, skipped: %s", pw->pw_dir);
+            continue;
+        }
+
         strncpy(homes[*count], pw->pw_dir, PATH_MAX - 1);
         homes[*count][PATH_MAX - 1] = '\0';
         (*count)++;
@@ -154,13 +179,12 @@ static void get_all_user_homes(char homes[MAX_USERS][PATH_MAX], int *count) {
 }
 
 // ============================================================================
-// ПОИСК ДИРЕКТОРИИ РАБОЧЕГО СТОЛА (с подавлением предупреждений)
+// ПОИСК ДИРЕКТОРИИ РАБОЧЕГО СТОЛА
 // ============================================================================
 
 static int find_desktop_directory(const char *home, char *desktop_path, size_t size) {
     const char *paths[] = {
         "/Desktop",
-        "/Рабочий стол",
         "/Рабочий стол",
         "/桌面",
         "/Desk",
@@ -204,7 +228,18 @@ static int find_desktop_directory(const char *home, char *desktop_path, size_t s
 
                     if (path[0] == '~' && path[1] == '/') {
                         ret = snprintf(desktop_path, size, "%s%s", home, path + 1);
+                    } else if (strncmp(path, "$HOME/", 6) == 0) {
+                        // Форма "$HOME/..." из user-dirs.dirs: раскрываем сами
+                        ret = snprintf(desktop_path, size, "%s/%s", home, path + 6);
                     } else if (path[0] == '/') {
+                        // Абсолютный путь из ПОЛЬЗОВАТЕЛЬСКОГО файла принимаем
+                        // только внутри /home: root не должен создавать/дописывать
+                        // файлы ошибок в произвольных каталогах системы
+                        if (strncmp(path, "/home/", 6) != 0) {
+                            log_message(LOG_WARNING,
+                                        "XDG_DESKTOP_DIR outside /home rejected: %s", path);
+                            continue;
+                        }
                         ret = snprintf(desktop_path, size, "%s", path);
                     } else {
                         ret = snprintf(desktop_path, size, "%s/%s", home, path);
@@ -228,9 +263,8 @@ static int find_desktop_directory(const char *home, char *desktop_path, size_t s
     return 0;
 }
 
-
 // ============================================================================
-// РОТАЦИЯ ЛОГ-ФАЙЛА (ОБРЕЗКА ДО 25МБ)
+// РОТАЦИЯ ЛОГ-ФАЙЛА (ОБРЕЗКА ДО 25МБ) - нативная, без system()/shell
 // ============================================================================
 
 static void rotate_log_file(const char *file_path) {
@@ -238,43 +272,84 @@ static void rotate_log_file(const char *file_path) {
     if (stat(file_path, &st) != 0) return;
     if (st.st_size < MAX_LOG_SIZE) return;
 
-    log_message(LOG_INFO, "Rotating log file (size: %ld bytes)", st.st_size);
+    log_message(LOG_INFO, "Rotating log file (size: %lld bytes)", (long long)st.st_size);
 
-    // Безопасное формирование пути с проверкой длины
     char temp_path[PATH_MAX];
     int len = snprintf(temp_path, sizeof(temp_path), "%s.tmp", file_path);
-
-    // Проверяем, что путь поместился в буфер
     if (len < 0 || (size_t)len >= sizeof(temp_path)) {
         log_message(LOG_WARNING, "Temp path too long for: %s", file_path);
         return;
     }
 
-    // Используем tail для сохранения последних 50% строк
-    char cmd[PATH_MAX + 100];
-    // Используем более безопасный подход: читаем файл построчно
-    // или используем приблизительное количество строк
-    long approx_lines = st.st_size / 80;  // Приблизительно строк в файле
-    long keep_lines = approx_lines / 2;    // Оставляем половину
+    // Ротация без shell: оставляем последнюю 1/KEEP_FRACTION часть файла.
+    // Перескакиваем к границе сохраняемой части и копируем хвост в tmp,
+    // затем атомарный rename. Command injection невозможна by design -
+    // пользовательский путь никогда не попадает в shell.
+    off_t keep_from = (off_t)st.st_size - (off_t)st.st_size / KEEP_FRACTION;
 
-    if (keep_lines < 1) keep_lines = 1;
-
-    // Формируем команду с проверкой длины
-    len = snprintf(cmd, sizeof(cmd),
-                   "tail -n +%ld \"%s\" > \"%s\" 2>/dev/null && mv \"%s\" \"%s\"",
-                   keep_lines, file_path, temp_path, temp_path, file_path);
-
-    if (len < 0 || (size_t)len >= sizeof(cmd)) {
-        log_message(LOG_WARNING, "Command too long for: %s", file_path);
+    int src_fd = open(file_path, O_RDONLY);
+    if (src_fd < 0) {
+        log_message(LOG_ERR, "Rotation: cannot open %s: %s", file_path, strerror(errno));
         return;
     }
 
-    int result = system(cmd);
-    if (result == 0) {
-        log_message(LOG_INFO, "Log file rotated successfully");
-    } else {
-        log_message(LOG_WARNING, "Log file rotation failed (exit code: %d)", result);
+    FILE *out = fopen(temp_path, "w");
+    if (!out) {
+        log_message(LOG_ERR, "Rotation: cannot create temp: %s", strerror(errno));
+        close(src_fd);
+        return;
     }
+
+    int io_failed = 0;
+
+    if (lseek(src_fd, keep_from, SEEK_SET) == (off_t)-1) {
+        log_message(LOG_ERR, "Rotation: lseek failed: %s", strerror(errno));
+        io_failed = 1;
+    }
+
+    if (!io_failed) {
+        char buf[65536];
+        ssize_t r;
+        while ((r = read(src_fd, buf, sizeof(buf))) > 0) {
+            size_t off = 0;
+            while (off < (size_t)r) {
+                size_t w = fwrite(buf + off, 1, (size_t)r - off, out);
+                if (w == 0) { io_failed = 1; break; }
+                off += w;
+            }
+            if (io_failed) break;
+        }
+        if (r < 0) {
+            log_message(LOG_ERR, "Rotation: read failed: %s", strerror(errno));
+            io_failed = 1;
+        }
+    }
+
+    // Финальная проверка: сброс буфера, флаг ошибок stdio и физическая запись
+    if (!io_failed &&
+        (fflush(out) != 0 || ferror(out) || fsync(fileno(out)) != 0)) {
+        log_message(LOG_ERR, "Rotation: write/fsync failed: %s", strerror(errno));
+        io_failed = 1;
+    }
+
+    fclose(out);
+    close(src_fd);
+
+    if (io_failed) {
+        // При любом сбое tmp удаляется, оригинал не тронут -
+        // осиротевшего .tmp больше не остаётся
+        unlink(temp_path);
+        log_message(LOG_WARNING, "Log rotation failed, original file kept");
+        return;
+    }
+
+    if (rename(temp_path, file_path) != 0) {
+        unlink(temp_path);
+        log_message(LOG_WARNING, "Rotation: rename failed: %s", strerror(errno));
+        return;
+    }
+
+    log_message(LOG_INFO, "Log file rotated successfully");
 }
 
 // ============================================================================
@@ -282,6 +357,8 @@ static void rotate_log_file(const char *file_path) {
 // ============================================================================
 
 static void write_error_to_desktop(const char *message) {
+    // На стеке ~400 КБ: запас при ulimit -s 8МБ двадцатикратный,
+    // но при росте MAX_USERS стоит перенести массив в static
     char homes[MAX_USERS][PATH_MAX];
     int user_count = 0;
 
@@ -295,7 +372,12 @@ static void write_error_to_desktop(const char *message) {
     time_t t = time(NULL);
     struct tm *tm_info = localtime(&t);
     char time_str[64];
-    strftime(time_str, sizeof(time_str), "%Y-%m-%d %H:%M:%S", tm_info);
+    if (tm_info) {
+        strftime(time_str, sizeof(time_str), "%Y-%m-%d %H:%M:%S", tm_info);
+    } else {
+        // Редкий сбой tzdata: strftime(NULL,...) упал бы на разыменовании
+        snprintf(time_str, sizeof(time_str), "unknown time");
+    }
 
     for (int i = 0; i < user_count; i++) {
         char desktop_path[MAX_PATH_LEN];
@@ -355,6 +437,7 @@ static void write_error_to_desktop(const char *message) {
         }
     }
 }
+
 // ============================================================================
 // ОСНОВНАЯ ФУНКЦИЯ
 // ============================================================================
@@ -366,7 +449,7 @@ static void print_usage(const char *prog) {
     fprintf(stderr, "\n");
     fprintf(stderr, "Options:\n");
     fprintf(stderr, "  -d, --daemon         Run as daemon\n");
-    fprintf(stderr, "  -i, --interval <sec> Check interval (default: 10)\n");
+    fprintf(stderr, "  -i, --interval <sec> Check interval (default: %d)\n", CHECK_INTERVAL);
     fprintf(stderr, "  -s, --syslog         Log to syslog (enabled by default)\n");
     fprintf(stderr, "  -n, --no-syslog      Disable syslog logging\n");
     fprintf(stderr, "  -h, --help           Show this help\n");
@@ -429,6 +512,18 @@ int main(int argc, char **argv) {
         close(STDIN_FILENO);
         close(STDOUT_FILENO);
         close(STDERR_FILENO);
+        // Вместо осиротевших 0/1/2 подсоединяем /dev/null: иначе первый же
+        // fopen после daemonization получил бы fd 1/2, и printf из
+        // log_message начал бы писать внутрь файла ошибок на рабочем столе
+        int devnull = open("/dev/null", O_RDWR);
+        if (devnull >= 0) {
+            dup2(devnull, STDIN_FILENO);
+            dup2(devnull, STDOUT_FILENO);
+            dup2(devnull, STDERR_FILENO);
+            if (devnull > STDERR_FILENO) close(devnull);
+        } else {
+            log_message(LOG_ERR, "Cannot open /dev/null: %s", strerror(errno));
+        }
     }
 
     log_message(LOG_INFO, "========================================");
@@ -458,7 +553,11 @@ int main(int argc, char **argv) {
                 time_t t = time(NULL);
                 struct tm *tm_info = localtime(&t);
                 char time_str[64];
-                strftime(time_str, sizeof(time_str), "%Y-%m-%d %H:%M:%S", tm_info);
+                if (tm_info) {
+                    strftime(time_str, sizeof(time_str), "%Y-%m-%d %H:%M:%S", tm_info);
+                } else {
+                    snprintf(time_str, sizeof(time_str), "unknown time");
+                }
 
                 char msg[512];
                 snprintf(msg, sizeof(msg),
