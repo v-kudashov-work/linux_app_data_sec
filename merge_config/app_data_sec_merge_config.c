@@ -10,15 +10,12 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <sys/file.h>
+#include "../app_data_sec_common.h"
 
 #define VERSION "0.8.2"
 #define VERSION_DATE "2026-12-20"
 
-#define MAX_LINE_LEN 1024
-#define MAX_PATH_LEN 256
-#define MAX_PROTECTED_PATHS 5000
-#define MAX_ALLOWED_PROGRAMS 80
-#define MAX_CONFIG_FILES 1000
+
 
 // Unprotect-запросы по природе редки и малы: отдельный лимит,
 // чтобы не держать под них массив на 5000 записей (~100 МБ worst-case)

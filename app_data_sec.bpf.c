@@ -3,6 +3,7 @@
 #include <linux/version.h>
 #include <bpf/bpf_helpers.h>
 #include <bpf/bpf_tracing.h>
+#include "app_data_sec_common.h"
 
 #ifndef EPERM
 #define EPERM 1
@@ -15,8 +16,6 @@
 #define VERSION "0.8.0"
 #define VERSION_DATE "2026-12-03"
 
-#define MAX_PROTECTED_PATHS 5000
-#define MAX_ALLOWED_PROGRAMS 80
 // #define MAX_UNIQUE_SCRIPTS 10
 // #define MAX_SCRIPTS_PER_FOLDER 3
 #define MAX_DEPTH_FOR_APP 16

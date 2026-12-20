@@ -20,6 +20,7 @@
 #include <fcntl.h>
 #include <signal.h>
 #include <pthread.h>
+#include "app_data_sec_common.h"
 
 // ============================================================================
 // НАСТРАИВАЕМЫЕ ПАРАМЕТРЫ
@@ -29,10 +30,6 @@
 
 #define CONFIG_PATH "/etc/app_data_sec.conf"
 #define PID_FILE "/run/app_data_sec_loader.pid"
-#define MAX_LINE_LEN 1024
-#define MAX_PROTECTED_PATHS 5000
-#define MAX_ALLOWED_PROGRAMS 80
-#define MAX_PATH_LEN 256
 #define RETRY_INTERVAL 15
 #define AUTOCONFIG_DIR "/etc/app_data_sec.autoconfig"
 #define AUTOCONFIG_TIMESTAMP "/etc/app_data_sec.autoconfig.timestamp"
@@ -42,7 +39,6 @@
 #define HOME_SCAN_WARMUP 120    // первые N секунд скан /home выполняется без задержки
 #define MAX_SCAN_MOUNT_PATHS 500 // Максимальное количество путей для scan_mount
 #define HOME_PATH "/home/" // Путь к домашним директориям
-#define MAX_HOME_USERS 1000 //Максимальное количество папок в папке /home/ (количество пользователей)
 
 // ============================================================================
 // ГЛОБАЛЬНЫЕ ПЕРЕМЕННЫЕ ДЛЯ ОТСЛЕЖИВАНИЯ ПОЛЬЗОВАТЕЛЕЙ

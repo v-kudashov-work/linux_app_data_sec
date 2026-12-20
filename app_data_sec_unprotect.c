@@ -9,13 +9,10 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <sys/file.h>
+#include "app_data_sec_common.h"
 
 #define VERSION "0.8.2"
 #define VERSION_DATE "2026-12-20"
-
-#define MAX_LINE_LEN 1024
-#define MAX_PATH_LEN 256
-#define MAX_PROTECTED_PATHS 1000
 
 // Общий замок конфига: тот же файл, что использует merge_config.
 // Все писатели /etc/app_data_sec.conf берут его на время
