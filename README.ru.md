@@ -82,6 +82,11 @@ sudo ./install_app_data_sec.sh
     Создаст конфигурационный файл
 
     Предложит добавить конфигурации для приложений
+
+Посмотреть версию установленного модуля:
+```bash
+app_data_sec_loader -v
+```
     
 # Конфигурация
   В папке /configs/ содержатся конфигурации для некоторых популярных программ. Импортировать всё можно командой:
@@ -236,6 +241,16 @@ sudo app_data_sec_merge_config /tmp/new.conf
 sudo app_data_sec_merge_config /etc/app_data_sec.d/
 ```
 
+# unprotect при слиянии app_data_sec_merge_config
+    Для удаления программы из папки в конфигурации слияния можно написать директиву unprotect:
+```bash
+unprotect <path> [prog1] [prog2] ... - удаляет программы из списка разрешенных
+Пути с пробелами можно заключать в кавычки: "path with spaces"
+Пример: protect "/home/user/My Documents" "/usr/bin/my app"
+Пример: protect ~/.secret "/usr/bin/my app" /bin/bash"
+```
+    Это может оказаться полезным, если для программы папку больше не нужно защищать (например, после обновления приложения)
+
 # Удаление защиты
 ```bash
 # Создание файла со списком для удаления
@@ -269,9 +284,37 @@ sudo app_data_sec_unprotect -l
 Для просмотра логов в syslog используется сервис app_data_sec_messages
 sudo journalctl -u app_data_sec_messages -f
 
-Чтобы перенаправить вывод eBpf модуля в системный лог, можно запустить app_data_sec_messages_to_syslog из суперпользователя:
+Чтобы перенаправить вывод eBpf модуля в системный лог и показать заблокированные обращения к папкам в виде списка, можно запустить app_data_sec_messages_to_syslog из суперпользователя:
 ```bash
 sudo app_data_sec_messages_to_syslog
+```
+
+Пример вывода (показывает только заблокированный доступ):
+```bash
+📊 APP DATA SEC MONITOR
+═══════════════════════════════════════════════════════════════════════════════
+Total entries: 16
+
+Entry #1
+Timestamp: 2026-12-09 19:15:51
+Folder Full Path: //home/vboxuser/.config/chromium
+Process Hierarchy:
+systemd (PID:1, EXE:/usr/lib/systemd/systemd)
+  |-systemd (PID:1889, EXE:/usr/lib/systemd/systemd)
+    |-app_data_sec_ch (PID:2282, EXE:/usr/local/bin/app_data_sec_checker)
+Operations: OPEN
+---------------------------
+===========================
+Entry #2
+Timestamp: 2026-12-09 19:15:55
+Folder Full Path: //home/vboxuser/.cache/chromium
+Process Hierarchy:
+systemd (PID:1, EXE:/usr/lib/systemd/systemd)
+  |-systemd (PID:1889, EXE:/usr/lib/systemd/systemd)
+    |-app_data_sec_ch (PID:2282, EXE:/usr/local/bin/app_data_sec_checker)
+Operations: OPEN
+---------------------------
+===========================
 ```
 
 или запустить в консоли:
