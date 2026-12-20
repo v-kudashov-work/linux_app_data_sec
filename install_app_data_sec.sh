@@ -448,10 +448,23 @@ echo -e "\n${BLUE}[INFO]${NC} Checking dependencies..."
 # Функция проверки и установки пакета
 check_package() {
     local pkg=$1
-    if ! command -v $pkg &> /dev/null; then
+    local installed=0
+
+    # dev/meta пакеты (build-essential, libbpf-dev и т.п.) не содержат
+    # бинарников с именем пакета, поэтому command -v для них всегда
+    # даёт "не найдено". Проверяем статус пакета через dpkg.
+    if command -v dpkg-query &> /dev/null; then
+        dpkg-query -W -f='${db:Status-Abbrev}' "$pkg" 2>/dev/null | grep -q '^ii' && installed=1
+    elif command -v rpm &> /dev/null; then
+        rpm -q "$pkg" &> /dev/null && installed=1
+    else
+        command -v "$pkg" &> /dev/null && installed=1
+    fi
+
+    if [ "$installed" -eq 0 ]; then
         echo -e "${YELLOW}[WARNING]${NC} $pkg not found. Installing..."
         $PKG_UPDATE 2>/dev/null || true
-        $PKG_INSTALL $pkg 2>/dev/null || true
+        $PKG_INSTALL "$pkg" 2>/dev/null || true
     fi
 }
 
