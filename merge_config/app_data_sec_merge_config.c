@@ -8,6 +8,11 @@
 #include <sys/types.h>
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <sys/file.h>
+
+#define VERSION "0.6.0"
+#define VERSION_DATE "2026-12-20"
 
 #define MAX_LINE_LEN 1024
 #define MAX_PATH_LEN 4096
@@ -441,25 +446,55 @@ static int remove_allowed_programs(protect_entry_t **entries_ptr, int *count,
 // ============================================================================
 
 static int write_config(const char *filename, protect_entry_t *entries, int count, int enable) {
-    if (!filename || !entries) {
-        fprintf(stderr, "Error: NULL pointer passed to write_config\n");
-        return -1;
-    }
-
-    char backup[MAX_PATH_LEN];
+    char backup[PATH_MAX], tmp[PATH_MAX];
     snprintf(backup, sizeof(backup), "%s.bak", filename);
+    snprintf(tmp,    sizeof(tmp),    "%s.tmp", filename);
 
+    // Бэкап — копированием, а не rename: rename перезаписал бы .bak
+    // уже новым содержимым при гонке и оригинал потерялся бы
     if (path_exists(filename)) {
-        if (rename(filename, backup) != 0) {
-            fprintf(stderr, "Warning: Cannot create backup %s: %s\n", backup, strerror(errno));
+        int src = open(filename, O_RDONLY);
+        int dst = open(backup, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (src >= 0 && dst >= 0) {
+            char buf[8192];
+            ssize_t n;
+            int copy_failed = 0;
+            while ((n = read(src, buf, sizeof(buf))) > 0) {
+                ssize_t off = 0;
+                while (off < n) {
+                    ssize_t w = write(dst, buf + off, (size_t)(n - off));
+                    if (w < 0) {
+                        if (errno == EINTR) continue;      // сигнал — повторяем
+                        copy_failed = 1;
+                        break;
+                    }
+                    off += w;
+                }
+                if (copy_failed) break;
+            }
+            if (n < 0) copy_failed = 1;                    // ошибка чтения оригинала
+
+            if (copy_failed) {
+                fprintf(stderr, "Error: failed to create backup %s: %s\n",
+                        backup, strerror(errno));
+                close(src);
+                close(dst);
+                unlink(backup);                            // не оставляем битый бэкап
+                return -1;                                 // запись конфига не начинаем
+            }
         } else {
-            printf("Backup created: %s\n", backup);
+            fprintf(stderr, "Error: cannot open files for backup: %s\n", strerror(errno));
+            if (src >= 0) close(src);
+            if (dst >= 0) close(dst);
+            return -1;
         }
+        if (src >= 0) close(src);
+        if (dst >= 0) { fsync(dst); close(dst); }
     }
 
-    FILE *fp = fopen(filename, "w");
+    FILE *fp = fopen(tmp, "w");
     if (!fp) {
-        fprintf(stderr, "Error: Cannot write %s: %s\n", filename, strerror(errno));
+        fprintf(stderr, "Error: Cannot write %s: %s\n", tmp, strerror(errno));
         return -1;
     }
 
@@ -504,7 +539,15 @@ static int write_config(const char *filename, protect_entry_t *entries, int coun
         fprintf(fp, "\n");
     }
 
+    fflush(fp);
+    fsync(fileno(fp));
     fclose(fp);
+
+    if (rename(tmp, filename) != 0) {            // атомарная подмена
+        fprintf(stderr, "Error: rename failed: %s\n", strerror(errno));
+        unlink(tmp);
+        return -1;
+    }
     printf("Config written: %s (%d entries)\n", filename, count);
     return 0;
 }
@@ -631,6 +674,18 @@ int main(int argc, char **argv) {
         fprintf(stderr, "Please use: sudo %s\n", argv[0]);
         return 1;
     }
+
+    int lock_fd = open("/run/app_data_sec_merge_config.lock", O_CREAT | O_RDWR, 0644);
+    if (lock_fd < 0) {
+        fprintf(stderr, "Error: cannot open lock file\n");
+        return 1;
+    }
+    if (flock(lock_fd, LOCK_EX) != 0) {
+        fprintf(stderr, "Error: another merge_config is running, exiting\n");
+        close(lock_fd);
+        return 1;
+    }
+// держим fd открытым до выхода — flock снимется автоматически
 
     // Определяем, файл это или директория
     int is_dir_mode = 0;

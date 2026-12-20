@@ -17,8 +17,8 @@
 // ============================================================================
 // НАСТРАИВАЕМЫЕ ПАРАМЕТРЫ
 // ============================================================================
-#define VERSION "0.5.6"
-#define VERSION_DATE "2026-08-23"
+#define VERSION "0.6.0"
+#define VERSION_DATE "2026-12-20"
 
 #define AUTOCONFIG_DIR "/etc/app_data_sec.autoconfig"
 #define AUTOCONFIG_TIMESTAMP "/etc/app_data_sec.autoconfig.timestamp"
@@ -80,10 +80,8 @@ static int autoconfig_changed(void) {
         return 0;
     }
 
-    // Получаем текущее время изменения директории
-    current_mtime = st.st_mtime;
-
-    // Проверяем, есть ли .conf файлы в директории
+    // Открываем директорию один раз: заодно проверяем наличие .conf
+    // и находим максимальный mtime среди них (ловит и правку существующего файла)
     DIR *dir = opendir(AUTOCONFIG_DIR);
     if (!dir) {
         SYSLOG_WARN("Cannot open auto-config directory: %s", AUTOCONFIG_DIR);
@@ -91,21 +89,31 @@ static int autoconfig_changed(void) {
     }
 
     int has_conf = 0;
+    time_t max_conf_mtime = 0;
     struct dirent *entry;
     while ((entry = readdir(dir)) != NULL) {
         if (entry->d_name[0] == '.') continue;
+
+        char full[PATH_MAX];
+        snprintf(full, sizeof(full), "%s/%s", AUTOCONFIG_DIR, entry->d_name);
+
+        struct stat fst;
+        if (stat(full, &fst) != 0 || !S_ISREG(fst.st_mode)) continue;
+
         char *ext = strrchr(entry->d_name, '.');
-        if (ext && strcmp(ext, ".conf") == 0) {
-            has_conf = 1;
-            break;
-        }
+        if (!ext || strcmp(ext, ".conf") != 0) continue;
+
+        has_conf = 1;
+        if (fst.st_mtime > max_conf_mtime)
+            max_conf_mtime = fst.st_mtime;
     }
     closedir(dir);
 
-    if (!has_conf) {
+    if (!has_conf || max_conf_mtime == 0) {
         SYSLOG_INFO_D("No .conf files in auto-config directory");
         return 0;
     }
+    current_mtime = max_conf_mtime;
 
     // Читаем сохранённое время
     FILE *fp = fopen(AUTOCONFIG_TIMESTAMP, "r");
