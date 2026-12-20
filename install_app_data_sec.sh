@@ -10,6 +10,18 @@ YELLOW='\033[1;33m'
 BLUE='\033[0;34m'
 NC='\033[0m'
 
+# Чтение ответа с /dev/tty: при закрытом stdin (пайп, cron, CI) read вернёт
+# ошибку, и под set -e вместо молчаливой смерти получим безопасный дефолт
+ask() {
+    local dflt="${2:-n}"
+    if read -p "$1" -n 1 -r </dev/tty; then
+        [ -z "$REPLY" ] && REPLY="$dflt"
+    else
+        REPLY="$dflt"
+    fi
+    echo
+}
+
 # ============================================================================
 # ОБРАБОТКА АРГУМЕНТОВ КОМАНДНОЙ СТРОКИ
 # ============================================================================
@@ -54,7 +66,7 @@ BPF_OBJ_PATH="/usr/local/lib/app_data_sec"
 LOG_PATH="/var/log"
 SERVICE_DIR="/etc/systemd/system"
 BACKUP_DIR="/root/app_data_sec_backup"
-CONFIG_SOURCE_DIR="./configs"  # Папка с предустановленными конфигами
+CONFIG_SOURCE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/configs"  # Папка с предустановленными конфигами (абсолютный путь)
 AUTOCONFIG_DIR="/etc/app_data_sec.autoconfig"      # Папка для автоматического импорта конфигов
 
 # Флаг обновления
@@ -107,8 +119,7 @@ if [ -f "$INSTALL_PATH/app_data_sec_loader" ] || [ -f "$BPF_OBJ_PATH/app_data_se
     echo -e "${YELLOW}[INFO]${NC} Existing installation detected!"
     echo -e "${BLUE}[INFO]${NC} This will update the module (services will be stopped and restarted)"
     echo ""
-    read -p "Continue with update? (y/n) " -n 1 -r
-    echo
+    ask "Continue with update? (y/N) "
     if [[ ! $REPLY =~ ^[Yy]$ ]]; then
         echo -e "${BLUE}[INFO]${NC} Update cancelled"
         exit 0
@@ -229,8 +240,7 @@ select_app_configs() {
     echo "  - Email clients (Thunderbird, etc.)"
     echo "  - And more..."
     echo ""
-    read -p "Install application configurations? (y/N) " -n 1 -r
-    echo
+    ask "Install application configurations? (y/N) "
 
     if [[ ! $REPLY =~ ^[Yy]$ ]]; then
         echo -e "${BLUE}[INFO]${NC} Skipping application configurations"
@@ -275,7 +285,7 @@ select_app_configs() {
     echo -e "${YELLOW}[INFO]${NC} Enter numbers separated by spaces (e.g., '1 3 5')"
     echo "  Or press Enter to skip all"
     echo ""
-    read -p "Select configurations to install: " selection
+    read -p "Select configurations to install: " selection </dev/tty || selection=""
 
     # Если пользователь ничего не ввёл
     if [ -z "$selection" ]; then
@@ -509,8 +519,7 @@ configure_bpf_lsm() {
     echo -e "${BLUE}Please restart the installation after the reboot.${NC}"
     echo ""
 
-    read -p "Configure BPF LSM now? (y/N) " -n 1 -r
-    echo
+    ask "Configure BPF LSM now? (y/N) "
     if [[ ! $REPLY =~ ^[Yy]$ ]]; then
         echo -e "${YELLOW}[INFO]${NC} Skipping GRUB configuration"
         echo -e "${YELLOW}[INFO]${NC} Manual steps:"
@@ -562,18 +571,21 @@ configure_bpf_lsm() {
                 NEW_CMDLINE=$(echo "$CURRENT_CMDLINE" | sed 's/lsm=\([^ ]*\)/lsm=\1,bpf/')
             fi
         else
-            # lsm= нет, добавляем только bpf (без других модулей)
-            echo -e "${BLUE}[INFO]${NC} Adding lsm=bpf..."
-            NEW_CMDLINE="$CURRENT_CMDLINE lsm=bpf"
+            # lsm= нет: переносим текущий runtime-набор LSM из /sys/kernel/security/lsm,
+            # чтобы не отключить capability/lockdown, и добавляем bpf в конец
+            echo -e "${BLUE}[INFO]${NC} Adding lsm=${CURRENT_LSM},bpf..."
+            NEW_CMDLINE="$CURRENT_CMDLINE lsm=${CURRENT_LSM},bpf"
         fi
 
         # Обновляем GRUB
-        sed -i "s/^GRUB_CMDLINE_LINUX_DEFAULT=.*/GRUB_CMDLINE_LINUX_DEFAULT=\"$NEW_CMDLINE\"/" /etc/default/grub
+        # Экранируем спецсимволы sed (&, \, /), иначе подстановка ломается
+        ESCAPED_CMDLINE=$(printf '%s' "$NEW_CMDLINE" | sed 's/[&/\]/\\&/g')
+        sed -i "s/^GRUB_CMDLINE_LINUX_DEFAULT=.*/GRUB_CMDLINE_LINUX_DEFAULT=\"${ESCAPED_CMDLINE}\"/" /etc/default/grub
 
     else
         # GRUB_CMDLINE_LINUX_DEFAULT нет, создаём с lsm=bpf
         echo -e "${BLUE}[INFO]${NC} Creating GRUB_CMDLINE_LINUX_DEFAULT with lsm=bpf..."
-        echo 'GRUB_CMDLINE_LINUX_DEFAULT="quiet splash lsm=bpf"' >> /etc/default/grub
+        echo "GRUB_CMDLINE_LINUX_DEFAULT=\"quiet splash lsm=${CURRENT_LSM},bpf\"" >> /etc/default/grub
     fi
 
     # Показываем изменения
@@ -608,8 +620,7 @@ configure_bpf_lsm() {
     echo -e "${YELLOW}[INFO]${NC} Reboot required for changes to take effect"
     echo ""
 
-    read -p "Please restart the installation after the reboot. Reboot now? (y/N) " -n 1 -r
-    echo
+    ask "Please restart the installation after the reboot. Reboot now? (y/N) "
     if [[ $REPLY =~ ^[Yy]$ ]]; then
         echo -e "${BLUE}[INFO]${NC} Rebooting in 5 seconds..."
         sleep 5
@@ -635,8 +646,7 @@ if ! cat /sys/kernel/security/lsm 2>/dev/null | grep -q "bpf"; then
     echo ""
 
     # Спрашиваем пользователя
-    read -p "Configure BPF LSM in GRUB now? (y/N) " -n 1 -r
-    echo
+    ask "Configure BPF LSM in GRUB now? (y/N) "
     if [[ $REPLY =~ ^[Yy]$ ]]; then
         configure_bpf_lsm
         # Если была настроена и требуется перезагрузка, инсталляция продолжится после reboot
@@ -651,8 +661,7 @@ if ! cat /sys/kernel/security/lsm 2>/dev/null | grep -q "bpf"; then
         echo "  Add: lsm=bpf"
         echo "  Then: sudo update-grub && sudo reboot"
         echo ""
-        read -p "Continue with installation anyway? (y/N) " -n 1 -r
-        echo
+        ask "Continue with installation anyway? (y/N) "
         if [[ ! $REPLY =~ ^[Yy]$ ]]; then
             echo -e "${BLUE}[INFO]${NC} Installation cancelled"
             exit 0
@@ -709,6 +718,18 @@ echo -e "\n${BLUE}[INFO]${NC} Setting up BPF include paths..."
 BPF_INCLUDE_DIRS=""
 BPF_EXTRA_FLAGS=""
 
+# Определяем целевую архитектуру для BPF-компиляции (ARM-машины -> arm64)
+case "$(uname -m)" in
+    x86_64)     BPF_EXTRA_FLAGS="-D__TARGET_ARCH_x86" ;;
+    aarch64)    BPF_EXTRA_FLAGS="-D__TARGET_ARCH_arm64" ;;
+    armv7l|arm) BPF_EXTRA_FLAGS="-D__TARGET_ARCH_arm" ;;
+    riscv64)    BPF_EXTRA_FLAGS="-D__TARGET_ARCH_riscv" ;;
+    *)
+        echo -e "${YELLOW}[WARNING]${NC} Unknown architecture: $(uname -m), defaulting to x86"
+        BPF_EXTRA_FLAGS="-D__TARGET_ARCH_x86"
+        ;;
+esac
+
 if [ "$IS_ALT" -eq 1 ]; then
     echo -e "${BLUE}[INFO]${NC} Searching for BPF headers in ALT Linux..."
 
@@ -757,11 +778,9 @@ if [ "$IS_ALT" -eq 1 ]; then
 
     # Добавляем дополнительные пути для ALT
     BPF_INCLUDE_DIRS="$BPF_INCLUDE_DIRS -I/usr/include"
-    BPF_EXTRA_FLAGS="-D__TARGET_ARCH_x86"
 else
     # Стандартные пути для Debian/Ubuntu
     BPF_INCLUDE_DIRS="-I/usr/include/bpf -I/usr/include"
-    BPF_EXTRA_FLAGS="-D__TARGET_ARCH_x86"
 fi
 
 echo -e "${BLUE}[INFO]${NC} BPF include paths: $BPF_INCLUDE_DIRS"
@@ -913,6 +932,15 @@ fi
 
 if [ -n "$MERGE_SRC" ] && [ -f "$MERGE_SRC" ]; then
     echo -e "${BLUE}[INFO]${NC} Found: $MERGE_SRC"
+    # merge_config включает app_data_sec_common.h: он должен лежать рядом с исходником
+    if [ ! -f "$(dirname "$MERGE_SRC")/app_data_sec_common.h" ]; then
+        if [ -f "./app_data_sec_common.h" ]; then
+            cp ./app_data_sec_common.h "$(dirname "$MERGE_SRC")/"
+        else
+            echo -e "${RED}[ERROR]${NC} app_data_sec_common.h not found (required by $MERGE_SRC)"
+            exit 1
+        fi
+    fi
     echo -e "${BLUE}[INFO]${NC} Compiling merge_config..."
     gcc -Wall -O2 -o app_data_sec_merge_config "$MERGE_SRC" 2>&1
 
@@ -965,6 +993,15 @@ fi
 
 if [ -n "$UNPROTECT_SRC" ] && [ -f "$UNPROTECT_SRC" ]; then
     echo -e "${BLUE}[INFO]${NC} Found: $UNPROTECT_SRC"
+    # unprotect включает app_data_sec_common.h: он должен лежать рядом с исходником
+    if [ ! -f "$(dirname "$UNPROTECT_SRC")/app_data_sec_common.h" ]; then
+        if [ -f "./app_data_sec_common.h" ]; then
+            cp ./app_data_sec_common.h "$(dirname "$UNPROTECT_SRC")/"
+        else
+            echo -e "${RED}[ERROR]${NC} app_data_sec_common.h not found (required by $UNPROTECT_SRC)"
+            exit 1
+        fi
+    fi
     echo -e "${BLUE}[INFO]${NC} Compiling unprotect..."
     gcc -Wall -O2 -o app_data_sec_unprotect "$UNPROTECT_SRC" 2>&1
 
@@ -1467,7 +1504,7 @@ MemoryDenyWriteExecute=true
 LockPersonality=true
 
 # Явно разрешаем запись в /etc для конфигов
-ReadWritePaths=/etc/app_data_sec.conf /etc/app_data_sec.autoconfig.timestamp /etc /run/app_data_sec_autoconfig.pid /run
+ReadWritePaths=/etc /run
 ReadOnlyPaths=/usr/local/bin/app_data_sec_merge_config /usr/bin/app_data_sec_merge_config /run/app_data_sec_loader.pid
 
 # Минимальные capabilities для работы с файлами в /etc
@@ -1489,19 +1526,22 @@ systemctl daemon-reload
 
 # Запускаем loader
 systemctl enable app_data_sec_loader 2>/dev/null || true
-systemctl restart app_data_sec_loader
+systemctl restart app_data_sec_loader || \
+    echo -e "${YELLOW}[WARNING]${NC} app_data_sec_loader failed to start, check: journalctl -u app_data_sec_loader"
 
 # Запускаем watchdog
 if [ -f "$INSTALL_PATH/app_data_sec_watchdog" ]; then
     systemctl enable app_data_sec_watchdog 2>/dev/null || true
-    systemctl restart app_data_sec_watchdog
+    systemctl restart app_data_sec_watchdog || \
+        echo -e "${YELLOW}[WARNING]${NC} app_data_sec_watchdog failed to start, check: journalctl -u app_data_sec_watchdog"
 fi
 
 # Запускаем autoconfig
 if [ -f "$INSTALL_PATH/app_data_sec_autoconfig" ]; then
     systemctl daemon-reload
     systemctl enable app_data_sec_autoconfig 2>/dev/null || true
-    systemctl restart app_data_sec_autoconfig
+    systemctl restart app_data_sec_autoconfig || \
+        echo -e "${YELLOW}[WARNING]${NC} app_data_sec_autoconfig failed to start, check: journalctl -u app_data_sec_autoconfig"
     echo -e "${GREEN}[OK]${NC} Service started: app_data_sec_autoconfig"
 fi
 
@@ -1556,7 +1596,7 @@ fi
 echo -e "\n${BLUE}[INFO]${NC} Checking BPF programs..."
 
 if command -v bpftool &> /dev/null; then
-    BPF_PROGS=$(bpftool prog list 2>/dev/null | grep -c "block_" || echo "0")
+    BPF_PROGS=$(bpftool prog list 2>/dev/null | grep -c "block_" || true)
     echo -e "  BPF programs loaded: $BPF_PROGS"
 
     # Проверяем карты
