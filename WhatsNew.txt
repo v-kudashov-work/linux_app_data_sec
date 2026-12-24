@@ -45,3 +45,23 @@ Ru
 + Увеличение максимального количества папок до 5000, программ в папке до 80
 + Улучшение логирования
 + Добавлено перечитывание конфига по команде --rescan
+
+v0.8.3
+24.12.2026
+En
++ Fixing errors in autoconfig and merge_config: added atomic update of the configuration file, added a mutex for running utilities with a queue waiting for the mutex to be released
++ Memory optimization for merge_config
++ Security fix for watchdog_informer
++ Moved some constants to a common file
++ Fixing install and uninstall
++ Replaced time checks with monotonic clocks for wachdog and loader
++ Snap configurations have been removed due to lack of compatibility; snap causes the creation of directories via a command‑line script without a separate executable file, so it will not be possible to create configurations for installed snap applications.
+
+Ru
++ Исправление ошибок autoconfig и merge_config: добавлено атомарное обновление файла конфигурации, добавлен мьютекс на запуск утилит с очередью ожидания освобождения мьютекса
++ Оптимизация памяти merge_config
++ Исправление безопасности watchdog_informer
++ Вынес в общий файл некоторые константы
++ Исправление install и uninstall
++ Замена проверки времени на монотонные часы для wachdog и loader
++ Удалены snap-конфигурации из-за отсутствия совместимости, snap вызывает создание каталогов через скрипт командной строки без отдельного исполняемого файла, поэтому конфигурации для установленных приложений из snap создать не получится
