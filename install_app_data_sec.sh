@@ -945,15 +945,7 @@ fi
 
 if [ -n "$MERGE_SRC" ] && [ -f "$MERGE_SRC" ]; then
     echo -e "${BLUE}[INFO]${NC} Found: $MERGE_SRC"
-    # merge_config включает app_data_sec_common.h: он должен лежать рядом с исходником
-    if [ ! -f "$(dirname "$MERGE_SRC")/app_data_sec_common.h" ]; then
-        if [ -f "./app_data_sec_common.h" ]; then
-            cp ./app_data_sec_common.h "$(dirname "$MERGE_SRC")/"
-        else
-            echo -e "${RED}[ERROR]${NC} app_data_sec_common.h not found (required by $MERGE_SRC)"
-            exit 1
-        fi
-    fi
+
     echo -e "${BLUE}[INFO]${NC} Compiling merge_config..."
     gcc -Wall -O2 -o app_data_sec_merge_config "$MERGE_SRC" 2>&1
 
