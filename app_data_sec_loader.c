@@ -2221,7 +2221,7 @@ int main(int argc, char **argv) {
                 CONFIG_CHECK_INTERVAL, RETRY_INTERVAL);
     SYSLOG_INFO("Config file: %s", CONFIG_PATH);
 
-    time_t last_folder_check = time(NULL);
+    time_t last_folder_check = mono_now();
 
     SYSLOG_INFO("Entering main loop...");
 
