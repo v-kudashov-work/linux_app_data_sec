@@ -455,6 +455,14 @@ static void print_usage(const char *prog) {
     fprintf(stderr, "  -h, --help           Show this help\n");
 }
 
+// Монотонные секунды для интервалов: не боятся скачков системных часов
+static time_t mono_seconds(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
+        return time(NULL);   // fallback на старых ядрах
+    return (time_t)ts.tv_sec;
+}
+
 int main(int argc, char **argv) {
     if (!check_single_instance()) {
         fprintf(stderr, "ERROR: Another instance of watchdog is already running\n");
@@ -533,7 +541,7 @@ int main(int argc, char **argv) {
     log_message(LOG_INFO, "Desktop file: %s on each user desktop (owned by root)", DESKTOP_FILE_NAME);
 
     while (1) {
-        time_t now = time(NULL);
+        time_t now = mono_seconds();
 
         if (now - last_check_time >= check_interval) {
             int is_running = is_process_running(PROCESS_NAME);
