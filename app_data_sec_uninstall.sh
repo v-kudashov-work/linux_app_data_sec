@@ -17,8 +17,9 @@ NC='\033[0m'
 ask() {
     local def="${2:-n}"
     local reply=""
-    if read -p "$1" -n 1 -r reply </dev/tty 2>/dev/null; then
-        echo
+    printf '%s' "$1" >&2
+    if read -n 1 -r reply </dev/tty 2>/dev/null; then
+        echo >&2
     else
         reply="$def"
         echo "[non-interactive: using default '$def']" >&2
